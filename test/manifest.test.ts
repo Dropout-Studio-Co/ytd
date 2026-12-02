@@ -686,6 +686,32 @@ test("completion creates the follow-on run atomically with its pending membershi
 	}
 });
 
+test("closing a manifest releases every file handle so the library directory can be removed", () => {
+	const f = fixture();
+	try {
+		const m = new Manifest("library", f.dir);
+		m.addVideos([
+			{ id: "a", title: "A" },
+			{ id: "b", title: "B" }
+		]);
+		m.beginRun({ profile, source: "regression", videoIds: ["a", "b"] });
+		// Every statement the manifest used to prepare without caching: saveMap, sync's add and
+		// drop, a normal claim, then a later claim that reclaims the expired lease and blocks the
+		// unit whose attempt budget the reclaim consumed.
+		m.saveMap("regression", [candidate], ["a", "b"], true);
+		m.jobs.sync("fetch", new Set(["a", "b"]));
+		m.jobs.sync("fetch", new Set(["a"]));
+		expect(m.jobs.claim("fetch", { maxAttempts: 1 })).toHaveLength(1);
+		const now = Date.now() + 16 * 60_000;
+		expect(m.jobs.claim("fetch", { maxAttempts: 1, now })).toEqual([]);
+		m.close();
+		rmSync(f.dir, { recursive: true, force: true });
+		expect(existsSync(f.dir)).toBe(false);
+	} finally {
+		f.cleanup();
+	}
+});
+
 test("failed follow-on commit rolls back completion and restores the original run identity", () => {
 	const f = fixture();
 	const m = new Manifest("library", f.dir);

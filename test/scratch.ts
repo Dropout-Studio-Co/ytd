@@ -1,6 +1,8 @@
+import type { Database } from "bun:sqlite";
 import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { Manifest } from "../src/manifest.ts";
 
 /**
  * Scratch space for fixtures whose cost is dominated by durable storage rather than by the
@@ -30,4 +32,23 @@ export function scratchDir(prefix: string): string {
 		}
 	}
 	return mkdtempSync(join(tmpdir(), prefix));
+}
+
+/** Whether a scratch directory was created on the memory-backed filesystem chosen at load time. */
+export function isMemoryBacked(dir: string): boolean {
+	return memoryBacked !== null && (dir === memoryBacked || dir.startsWith(`${memoryBacked}/`));
+}
+
+/**
+ * Drop fsyncs for one fixture manifest when its scratch directory is disk-backed.
+ *
+ * Where `/dev/shm` exists the fixture already avoids the cost. macOS and Windows have no such
+ * filesystem, and there the ~60k scheduler commits behind the 10,000-video fixtures spend their
+ * time waiting on a runner's disk rather than exercising the queue. Durability is not what those
+ * fixtures assert, and the recovery fixtures keep the production default. Production PRAGMAs are
+ * untouched: this reaches the underlying test-only connection directly.
+ */
+export function disableFixtureSync(manifest: Manifest, dir: string): void {
+	if (isMemoryBacked(dir)) return;
+	(manifest as unknown as { db: Database }).db.run("PRAGMA synchronous=OFF");
 }

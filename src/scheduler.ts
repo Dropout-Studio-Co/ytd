@@ -117,9 +117,9 @@ export class JobScheduler {
 		const add = [...needed].filter((id) => !known.has(id));
 		if (!drop.length && !add.length) return;
 		this.db.transaction(() => {
-			const remove = this.db.prepare("DELETE FROM jobs WHERE run_id=? AND id=? AND stage=?");
+			const remove = this.db.query("DELETE FROM jobs WHERE run_id=? AND id=? AND stage=?");
 			for (const row of drop) remove.run(runId, row.id, stage);
-			const insert = this.db.prepare(
+			const insert = this.db.query(
 				"INSERT INTO jobs(run_id,id,stage,state,attempts,available_at,lease_token,lease_expires,reason,updated) VALUES (?,?,?,'pending',0,?,NULL,0,NULL,?)"
 			);
 			for (const id of add) insert.run(runId, id, stage, now, now);
@@ -195,7 +195,7 @@ export class JobScheduler {
 			owner_pid: number | null;
 		}[];
 		let reclaimed = 0;
-		const update = this.db.prepare(
+		const update = this.db.query(
 			"UPDATE jobs SET state='pending', lease_token=NULL, lease_expires=0, updated=? WHERE run_id=? AND id=? AND stage=? AND lease_token=?"
 		);
 		for (const row of rows) {
@@ -246,7 +246,7 @@ export class JobScheduler {
 		if (!rows.length) return [];
 		const runId = this.runId();
 		this.db.transaction(() => {
-			const update = this.db.prepare(
+			const update = this.db.query(
 				`UPDATE jobs SET state='blocked', available_at=?, lease_token=NULL, lease_expires=0, reason=?, updated=?
 				 WHERE run_id=? AND id=? AND stage=? AND state='pending' AND attempts>=?`
 			);
@@ -297,7 +297,7 @@ export class JobScheduler {
 					attempts: number;
 				}[];
 				const claimed: JobRecord[] = [];
-				const update = this.db.prepare(
+				const update = this.db.query(
 					"UPDATE jobs SET state='running', attempts=attempts+1, lease_token=?, lease_expires=?, owner_pid=?, updated=? WHERE run_id=? AND id=? AND stage=?"
 				);
 				for (const row of eligible) {

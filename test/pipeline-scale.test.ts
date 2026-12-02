@@ -76,6 +76,7 @@ import { runIngestPipeline } from ${src("pipeline.ts")};
 import { atomicCache, transcriptPath } from ${src("fetch.ts")};
 import { mapBatch, reduce } from ${src("distill.ts")};
 import { registerStreaming } from ${src("cli.ts")};
+import { disableFixtureSync } from ${JSON.stringify(join(import.meta.dir, "scratch.ts"))};
 
 const source = "https://www.youtube.com/@fixture";
 const slug = channelSlug(source);
@@ -87,6 +88,7 @@ const manifest = await Manifest.open("manifest", join(DATA_DIR, "library"), {
   sourceDir: DATA_DIR,
   legacyRoot: DATA_DIR
 });
+disableFixtureSync(manifest, DATA_DIR);
 const claim = await manifest.beginSourceClaim(source);
 const discovery = new DiscoveryLog(slug);
 discovery.begin();

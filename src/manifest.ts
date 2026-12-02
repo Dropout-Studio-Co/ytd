@@ -622,7 +622,7 @@ export class Manifest {
 				key,
 				halalNotes === undefined ? candidates : { candidates, sourceIds: videoIds, halalNotes }
 			);
-			const insert = this.db.prepare(
+			const insert = this.db.query(
 				"INSERT OR IGNORE INTO candidates(run_id,candidate_key,value) VALUES (?,?,?)"
 			);
 			for (const c of candidates)

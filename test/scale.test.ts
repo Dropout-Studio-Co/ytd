@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { rmSync } from "node:fs";
 import { Manifest } from "../src/manifest.ts";
 import type { VideoRow } from "../src/manifest.ts";
-import { scratchDir } from "./scratch.ts";
+import { disableFixtureSync, scratchDir } from "./scratch.ts";
 
 /**
  * Scale and recovery behaviour of the durable queue.
@@ -28,6 +28,7 @@ const ids = (count: number): string[] =>
 /** Register a run over `count` videos and queue both stages of every one of them. */
 async function open(dir: string, count: number, source = "url"): Promise<Manifest> {
 	const manifest = await Manifest.open("manifest", dir, { sourceDir: dir, legacyRoot: dir });
+	disableFixtureSync(manifest, dir);
 	manifest.addVideos(ids(count).map((id) => ({ id, title: `Video ${id}` })));
 	manifest.beginRun({ profile, source, videoIds: ids(count) });
 	manifest.jobs.sync("fetch", new Set(ids(count)));
@@ -150,6 +151,7 @@ test("a killed session resumes into the same result as an uninterrupted run", as
 				sourceDir: second.dir,
 				legacyRoot: second.dir
 			});
+			disableFixtureSync(resumed, second.dir);
 			resumed.beginRun({ profile, source: "url", videoIds: ids(400) });
 			// A dead session's leases are reclaimed once their lifetime elapses, and only then.
 			expect(resumed.jobs.resetExpired(Date.now() + 61_000)).toBe(3);
