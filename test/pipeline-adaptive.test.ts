@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCommand } from "../src/process.ts";
+import { envWithHome, envWithPath, writeFakeExecutable } from "./fake-exec.ts";
 
 /**
  * Adaptive concurrency must change what runs, not just what is recorded.
@@ -59,12 +60,12 @@ function fixture() {
 	const bin = join(root, "bin");
 	const home = join(root, "home");
 	for (const dir of [bin, home]) mkdirSync(dir, { recursive: true });
+	const executables = new Map<string, string>();
 	for (const [name, body] of [
 		["yt-dlp", fakeYtDlp],
 		["fixture-agent", fakeAgent]
 	] as const) {
-		writeFileSync(join(bin, name), body);
-		chmodSync(join(bin, name), 0o755);
+		executables.set(name, writeFakeExecutable(bin, name, body));
 	}
 	const ids = Array.from({ length: VIDEOS }, (_, i) => `V${String(i).padStart(10, "0")}`);
 	const timeline = join(root, "timeline.txt");
@@ -85,7 +86,7 @@ import { routingSnapshot } from ${src("agents.ts")};
 import { runIngestPipeline } from ${src("pipeline.ts")};
 import { mkdirSync } from "node:fs";
 const ids = ${JSON.stringify(ids)};
-const base = { agent: "fixture", model: "fixture-model", custom: { executable: ${JSON.stringify(join(bin, "fixture-agent"))}, args: ["{model}"] } };
+const base = { agent: "fixture", model: "fixture-model", custom: { executable: ${JSON.stringify(executables.get("fixture-agent"))}, args: ["{model}"] } };
 const profile = { ...base, routing: routingSnapshot(base) };
 mkdirSync(RUN_DIR, { recursive: true });
 const manifest = await Manifest.open("manifest", join(DATA_DIR, "library"), { sourceDir: DATA_DIR, legacyRoot: DATA_DIR });
@@ -119,9 +120,7 @@ manifest.close();
 		samples,
 		ids,
 		env: {
-			...process.env,
-			HOME: home,
-			PATH: `${bin}:${process.env.PATH}`,
+			...envWithPath(bin, envWithHome(home)),
 			YTD_FIXTURE_TIMELINE: timeline,
 			YTD_FIXTURE_SAMPLES: samples,
 			YTD_FIXTURE_THROTTLED: ids[0]!

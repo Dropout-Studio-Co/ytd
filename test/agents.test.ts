@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
-	chmodSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
@@ -25,6 +24,7 @@ import {
 } from "../src/agents.ts";
 import { OPENCODE_CONFIG_HOME, RUN_DIR } from "../src/config.ts";
 import { runCommand, type CommandResult } from "../src/process.ts";
+import { prependProcessPath, tamperFakeExecutable, writeFakeExecutable } from "./fake-exec.ts";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -216,16 +216,14 @@ describe("subprocess lifecycle", () => {
 test("fake built-in harnesses enforce capabilities and return their supported protocols", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "ytd-agents-"));
 	dirs.push(dir);
-	const oldPath = process.env.PATH;
 	const oldOutput = process.env.YTD_TEST_OUTPUT;
+	const restorePath = prependProcessPath(dir);
 	try {
-		process.env.PATH = `${dir}:${oldPath}`;
 		for (const agent of Object.keys(protocols)) {
-			const script = join(dir, agent);
-			writeFileSync(
-				script,
-				`#!${process.execPath}
-const args=process.argv.slice(2);
+			const script = writeFakeExecutable(
+				dir,
+				agent,
+				`const args=process.argv.slice(2);
 if(args.includes("--help")) console.log(${JSON.stringify("--tools --strict-mcp-config --mcp-config --settings --permission-prompts --sandbox --json --ephemeral --config --no-tools --no-extensions --no-mcp --no-context-files --format --model --pure --agent")});
 else if(args.includes("features")) console.log(${JSON.stringify(CODEX_DISABLED_FEATURES.map((n) => `${n} stable false`).join("\n"))});
 else if(args.includes("mcp")) {
@@ -240,7 +238,6 @@ else if(args.includes("config")){let p=JSON.parse(process.env.OPENCODE_CONFIG_CO
 else{process.stdin.resume();process.stdin.on("end",()=>console.log(process.env.YTD_TEST_OUTPUT))}
 `
 			);
-			chmodSync(script, 0o700);
 			process.env.YTD_TEST_OUTPUT = encoded(agent);
 			expect(routingSnapshot(profile(agent)).executable).toBe(realpathSync(script));
 			const selected = await preflight(profile(agent));
@@ -271,17 +268,17 @@ else{process.stdin.resume();process.stdin.on("end",()=>console.log(process.env.Y
 			const result = await agentPrompt("source", selected);
 			expect(result.error ?? result.ok).toBe(true);
 			expect(result.text).toBe("answer: usage limit");
-			writeFileSync(script, "#!/does-not-exist\n");
+			tamperFakeExecutable(script);
 			expect((await agentPrompt("source", selected)).kind).toBe("routing");
 		}
-		writeFileSync(join(dir, "pi"), `#!${process.execPath}\nconsole.log("old unsupported CLI");\n`);
+		writeFakeExecutable(dir, "pi", `console.log("old unsupported CLI");\n`);
 		await expect(preflight(profile("pi"))).rejects.toThrow("required restrictions");
 	} finally {
-		process.env.PATH = oldPath;
+		restorePath();
 		if (oldOutput === undefined) delete process.env.YTD_TEST_OUTPUT;
 		else process.env.YTD_TEST_OUTPUT = oldOutput;
 	}
-});
+}, 120_000);
 
 test("custom executable/argv never becomes a shell command and passes model/effort explicitly", async () => {
 	const selected = await preflight({
@@ -350,17 +347,17 @@ describe("OpenCode 2", () => {
 		{ type: "step_finish", timestamp: 3, sessionID: "s", part: { reason: "stop" } }
 	];
 	// Mirrors OpenCode 2.1.4: config sources, a private authenticated server and run JSON events.
-	const fake = (record: string) => `#!${process.execPath}
+	const fake = (record: string) => `import { writeFileSync } from "node:fs";
 const args=process.argv.slice(2), env=process.env;
 const config=JSON.parse(env.OPENCODE_CONFIG_CONTENT||"{}"), inline=env.YTD_TEST_IGNORE_INLINE?{}:config;
 const models=${JSON.stringify(models)};
 if(args[0]==="run"&&args.includes("--help")) console.log("--standalone --session --model --agent --format --auto");
-else if(args[0]==="models") require("fs").writeFileSync(${JSON.stringify(record)}+".shared-models","used");
+else if(args[0]==="models") writeFileSync(${JSON.stringify(record)}+".shared-models","used");
 else if(args[0]==="api"&&env.YTD_TEST_API_FAIL) process.exit(2);
 else if(args[0]==="api"&&args.at(-1)==="/api/config") console.log(JSON.stringify([{type:"document",path:"/cfg/opencode.json",info:{mcp:{servers:{plain:{type:"local",command:["x"]}}},...(env.YTD_TEST_DECLARED_PLUGIN?{plugins:["pkg"]}:{})}},...(env.YTD_TEST_IGNORE_INLINE?[]:[{type:"document",info:config}])]));
 else if(args[0]==="api"&&args.at(-1)==="/api/model") console.log(JSON.stringify({location:{},data:models}));
 else if(args[0]==="serve"){
- require("fs").writeFileSync(${JSON.stringify(record)}+".serve-pid",String(process.pid));
+ writeFileSync(${JSON.stringify(record)}+".serve-pid",String(process.pid));
  if(env.YTD_TEST_SERVE_EXIT) process.exit(3);
  let pluginReads=0;
  Bun.serve({port:Number(args[args.indexOf("--port")+1]),hostname:"127.0.0.1",fetch(req){
@@ -375,23 +372,23 @@ else if(args[0]==="serve"){
   return Response.json({location:{},data});
  }});
 }
-else{let input="";process.stdin.on("data",d=>input+=d);process.stdin.on("end",()=>{require("fs").writeFileSync(${JSON.stringify(record)},JSON.stringify({args,pwd:env.PWD,xdg:env.XDG_CONFIG_HOME,config,input}));if(env.YTD_TEST_STDERR)console.error(env.YTD_TEST_STDERR);console.log(env.YTD_TEST_OUTPUT)})}
+else{let input="";process.stdin.on("data",d=>input+=d);process.stdin.on("end",()=>{writeFileSync(${JSON.stringify(record)},JSON.stringify({args,pwd:process.cwd(),xdg:env.XDG_CONFIG_HOME,config,input}));if(env.YTD_TEST_STDERR)console.error(env.YTD_TEST_STDERR);console.log(env.YTD_TEST_OUTPUT)})}
 `;
 	const withFake = async (run: (record: string) => Promise<void>) => {
 		const dir = mkdtempSync(join(tmpdir(), "ytd-opencode2-"));
 		dirs.push(dir);
 		const record = join(dir, "record.json");
-		writeFileSync(join(dir, "opencode"), fake(record));
-		chmodSync(join(dir, "opencode"), 0o700);
+		writeFakeExecutable(dir, "opencode", fake(record));
 		const saved = { ...process.env };
+		const restorePath = prependProcessPath(dir);
 		const verifyMs = OPENCODE_V2.verifyMs;
-		process.env.PATH = `${dir}:${saved.PATH}`;
 		process.env.YTD_TEST_OUTPUT = events.map((e) => JSON.stringify(e)).join("\n");
 		OPENCODE_V2.verifyMs = 4000;
 		try {
 			await run(record);
 		} finally {
 			OPENCODE_V2.verifyMs = verifyMs;
+			restorePath();
 			for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
 			Object.assign(process.env, saved);
 		}
@@ -430,7 +427,7 @@ else{let input="";process.stdin.on("data",d=>input+=d);process.stdin.on("end",()
 			expect(result.reportedModel).toBeUndefined();
 			const seen = JSON.parse(readFileSync(record, "utf8"));
 			expect(seen.input).toBe("source text");
-			expect(seen.pwd).toBe(RUN_DIR);
+			expect(realpathSync(seen.pwd)).toBe(realpathSync(RUN_DIR));
 			expect(seen.xdg).toBe(OPENCODE_CONFIG_HOME);
 			expect(seen.config.mcp.servers.plain).toEqual({
 				type: "local",
@@ -443,7 +440,7 @@ else{let input="";process.stdin.on("data",d=>input+=d);process.stdin.on("end",()
 			const variantInModel = await preflight({ agent: "opencode", model: `${model}#max` });
 			expect(commandFor(variantInModel).argv.at(-1)).toBe(`${model}#max`);
 		});
-	});
+	}, 120_000);
 
 	test("fails closed when isolation, model or variant cannot be proven", async () => {
 		await withFake(async (record) => {
@@ -485,7 +482,7 @@ else{let input="";process.stdin.on("data",d=>input+=d);process.stdin.on("end",()
 				).kind
 			).toBe("restriction");
 		});
-	}, 30000);
+	}, 120_000);
 
 	test("free-limit errors, rejected permissions and tool events are classified", () => {
 		const p = { agent: "opencode", model };
@@ -566,7 +563,7 @@ else{let input="";process.stdin.on("data",d=>input+=d);process.stdin.on("end",()
 			expect(await discoverModels("opencode")).toEqual([]);
 			expect(existsSync(`${record}.shared-models`)).toBe(false);
 		});
-	});
+	}, 120_000);
 });
 
 test("codex routing fingerprint ignores Codex-written state tables but pins routing config", () => {
@@ -576,18 +573,15 @@ test("codex routing fingerprint ignores Codex-written state tables but pins rout
 	const home = join(dir, "home");
 	mkdirSync(bin);
 	mkdirSync(home);
-	const script = join(bin, "codex");
-	writeFileSync(script, `#!${process.execPath}\n`);
-	chmodSync(script, 0o700);
+	writeFakeExecutable(bin, "codex", "");
 	const config = join(home, "config.toml");
-	const oldPath = process.env.PATH;
+	const restorePath = prependProcessPath(bin);
 	const oldHome = process.env.CODEX_HOME;
 	const fingerprint = (toml: string) => {
 		writeFileSync(config, toml);
 		return routingSnapshot(profile("codex")).fingerprint;
 	};
 	try {
-		process.env.PATH = `${bin}:${oldPath}`;
 		process.env.CODEX_HOME = home;
 		const base = 'model = "m"\napproval_policy = "never"\n[mcp_servers.a]\ncommand = "x"\n';
 		const pinned = fingerprint(base);
@@ -611,8 +605,8 @@ test("codex routing fingerprint ignores Codex-written state tables but pins rout
 		expect(fingerprint("= not toml")).not.toBe(pinned);
 		expect(fingerprint("= not toml ")).not.toBe(fingerprint("= not toml"));
 	} finally {
-		process.env.PATH = oldPath;
+		restorePath();
 		if (oldHome === undefined) delete process.env.CODEX_HOME;
 		else process.env.CODEX_HOME = oldHome;
 	}
-});
+}, 60_000);

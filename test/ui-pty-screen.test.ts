@@ -18,6 +18,12 @@ import { TerminalScreen } from "./terminal-screen.ts";
 
 const fixture = join(import.meta.dir, "ui-pty-fixture.ts");
 
+/**
+ * `Bun.Terminal` is POSIX-only, so the real-PTY suites are skipped explicitly on Windows and
+ * execute in full on Linux and macOS.
+ */
+const ptyTest = test.skipIf(process.platform === "win32");
+
 interface ScreenRun {
 	/** The final screen, as an operator would read it. */
 	screen: ReturnType<TerminalScreen["snapshot"]>;
@@ -69,61 +75,73 @@ async function screenAfter(step: string, columns = 100, rows = 48): Promise<Scre
 	return { screen: screen.snapshot(), raw: raw() };
 }
 
-test("a completed live session keeps its evidence, its measured report and its runtime, and leaves no frame behind", async () => {
-	const { screen, raw } = await screenAfter("session");
-	// The three lines that were erased before the fix: saved model identity, what the harness
-	// reported, and how much of the source review could be evidenced.
-	expect(screen.has("Model identity (saved successful calls for this run): 3 total")).toBe(true);
-	expect(screen.has("Harness-reported model: fixture-model (3 calls).")).toBe(true);
-	expect(screen.has("Source review evidence: 2/2 completed sources recorded")).toBe(true);
-	// The measured report is output too, and it arrives whole.
-	expect(screen.has("Performance (measured):")).toBe(true);
-	// Also printed while the region was drawing: a warning is never covered by a frame.
-	expect(
-		screen.has("Listing warning: single: metadata lookup exited unsuccessfully (exit 1)")
-	).toBe(true);
-	// The region is gone rather than stale: no identity rule, no bar, no stage checklist.
-	expect(screen.has("YTD  /  KNOWLEDGE INGESTION")).toBe(false);
-	expect(screen.has("Total still growing; counts shown instead of a fraction")).toBe(false);
-	expect(screen.has("12/20 extracted")).toBe(false);
-	// Exactly one runtime line, and it closes the session.
-	expect(screen.rows.filter((row) => row.includes("Total runtime:"))).toHaveLength(1);
-	expect(screen.last).toBe("Total runtime: 00:00:04 (4s)");
-	// The cursor was left at the start of a line and visible, so the terminal is usable.
-	expect(screen.cursor.column).toBe(0);
-	expect(raw).not.toContain("\u001b[?25l");
-	expect(raw).not.toContain("\u001b[?1049h");
-});
+ptyTest(
+	"a completed live session keeps its evidence, its measured report and its runtime, and leaves no frame behind",
+	async () => {
+		const { screen, raw } = await screenAfter("session");
+		// The three lines that were erased before the fix: saved model identity, what the harness
+		// reported, and how much of the source review could be evidenced.
+		expect(screen.has("Model identity (saved successful calls for this run): 3 total")).toBe(true);
+		expect(screen.has("Harness-reported model: fixture-model (3 calls).")).toBe(true);
+		expect(screen.has("Source review evidence: 2/2 completed sources recorded")).toBe(true);
+		// The measured report is output too, and it arrives whole.
+		expect(screen.has("Performance (measured):")).toBe(true);
+		// Also printed while the region was drawing: a warning is never covered by a frame.
+		expect(
+			screen.has("Listing warning: single: metadata lookup exited unsuccessfully (exit 1)")
+		).toBe(true);
+		// The region is gone rather than stale: no identity rule, no bar, no stage checklist.
+		expect(screen.has("YTD  /  KNOWLEDGE INGESTION")).toBe(false);
+		expect(screen.has("Total still growing; counts shown instead of a fraction")).toBe(false);
+		expect(screen.has("12/20 extracted")).toBe(false);
+		// Exactly one runtime line, and it closes the session.
+		expect(screen.rows.filter((row) => row.includes("Total runtime:"))).toHaveLength(1);
+		expect(screen.last).toBe("Total runtime: 00:00:04 (4s)");
+		// The cursor was left at the start of a line and visible, so the terminal is usable.
+		expect(screen.cursor.column).toBe(0);
+		expect(raw).not.toContain("\u001b[?25l");
+		expect(raw).not.toContain("\u001b[?1049h");
+	}
+);
 
-test("evidence printed without the region's ownership is exactly what the screen catches", async () => {
-	// The control for this whole file: the same lines, printed straight to stdout as the code did
-	// before the correction. The reconstructed screen loses them — which is why a byte-stream
-	// assertion could not have failed on the defect.
-	const { screen } = await screenAfter("session-uncoordinated");
-	expect(screen.has("Model identity (saved successful calls for this run): 3 total")).toBe(false);
-	expect(screen.has("Total runtime: 00:00:04 (4s)")).toBe(true);
-});
+ptyTest(
+	"evidence printed without the region's ownership is exactly what the screen catches",
+	async () => {
+		// The control for this whole file: the same lines, printed straight to stdout as the code did
+		// before the correction. The reconstructed screen loses them — which is why a byte-stream
+		// assertion could not have failed on the defect.
+		const { screen } = await screenAfter("session-uncoordinated");
+		expect(screen.has("Model identity (saved successful calls for this run): 3 total")).toBe(false);
+		expect(screen.has("Total runtime: 00:00:04 (4s)")).toBe(true);
+	}
+);
 
-test("a waiting message printed during a live run survives the frames that follow it", async () => {
-	const { screen } = await screenAfter("session-waiting");
-	expect(screen.has("Waiting for overlapping source or videos\u2026")).toBe(true);
-	expect(screen.last).toBe("Total runtime: 00:00:04 (4s)");
-	expect(screen.has("YTD  /  KNOWLEDGE INGESTION")).toBe(false);
-});
+ptyTest(
+	"a waiting message printed during a live run survives the frames that follow it",
+	async () => {
+		const { screen } = await screenAfter("session-waiting");
+		expect(screen.has("Waiting for overlapping source or videos\u2026")).toBe(true);
+		expect(screen.last).toBe("Total runtime: 00:00:04 (4s)");
+		expect(screen.has("YTD  /  KNOWLEDGE INGESTION")).toBe(false);
+	}
+);
 
-test("a failed live session says it failed, keeps the reason, and still closes cleanly", async () => {
-	const { screen, raw } = await screenAfter("session-failed");
-	expect(screen.has("the run ended while work was still pending; progress is preserved")).toBe(
-		true
-	);
-	expect(screen.has("Failed: the run did not meet its processing requirements")).toBe(true);
-	expect(screen.last).toBe("Total runtime: 00:00:04 (4s)");
-	expect(screen.has("YTD  /  KNOWLEDGE INGESTION")).toBe(false);
-	// The failure went to the error stream, as it always has, and still reached the terminal.
-	expect(raw).toContain("Error:");
-});
+ptyTest(
+	"a failed live session says it failed, keeps the reason, and still closes cleanly",
+	async () => {
+		const { screen, raw } = await screenAfter("session-failed");
+		expect(screen.has("the run ended while work was still pending; progress is preserved")).toBe(
+			true
+		);
+		expect(screen.has("Failed: the run did not meet its processing requirements")).toBe(true);
+		expect(screen.last).toBe("Total runtime: 00:00:04 (4s)");
+		expect(screen.has("YTD  /  KNOWLEDGE INGESTION")).toBe(false);
+		// The failure went to the error stream, as it always has, and still reached the terminal.
+		expect(raw).toContain("Error:");
+	}
+);
 
-test("a cancelled live session says it was interrupted rather than failed", async () => {
+ptyTest("a cancelled live session says it was interrupted rather than failed", async () => {
 	const { screen } = await screenAfter("session-cancelled");
 	expect(screen.has("Cancelled: ingestion was interrupted")).toBe(true);
 	expect(screen.has("Failed:")).toBe(false);
@@ -131,22 +149,25 @@ test("a cancelled live session says it was interrupted rather than failed", asyn
 	expect(screen.has("YTD  /  KNOWLEDGE INGESTION")).toBe(false);
 });
 
-test("a frame drawn from wide characters is trimmed by columns, so its cleanup leaves no tail behind", async () => {
-	// The region's height arithmetic assumes one terminal row per frame line. A CJK channel name
-	// measured by character count would make a line wider than the terminal, wrap it, and leave
-	// the last row of the frame standing after the erase — so the frame is drawn from wide text
-	// here. Only the region ever prints that text, which is why its absence from the final screen
-	// is what proves the whole frame went away.
-	const { screen } = await screenAfter("session-wide", 56, 60);
-	expect(screen.has("Model identity (saved")).toBe(true);
-	expect(screen.has("Source review evidence: 2/2")).toBe(true);
-	expect(screen.has("\u65e5\u672c\u8a9e")).toBe(false);
-	expect(screen.has("YTD  /  KNOWLEDGE INGESTION")).toBe(false);
-	expect(screen.rows.filter((row) => row.includes("Total runtime:"))).toHaveLength(1);
-	expect(screen.last).toBe("Total runtime: 00:00:04 (4s)");
-});
+ptyTest(
+	"a frame drawn from wide characters is trimmed by columns, so its cleanup leaves no tail behind",
+	async () => {
+		// The region's height arithmetic assumes one terminal row per frame line. A CJK channel name
+		// measured by character count would make a line wider than the terminal, wrap it, and leave
+		// the last row of the frame standing after the erase — so the frame is drawn from wide text
+		// here. Only the region ever prints that text, which is why its absence from the final screen
+		// is what proves the whole frame went away.
+		const { screen } = await screenAfter("session-wide", 56, 60);
+		expect(screen.has("Model identity (saved")).toBe(true);
+		expect(screen.has("Source review evidence: 2/2")).toBe(true);
+		expect(screen.has("\u65e5\u672c\u8a9e")).toBe(false);
+		expect(screen.has("YTD  /  KNOWLEDGE INGESTION")).toBe(false);
+		expect(screen.rows.filter((row) => row.includes("Total runtime:"))).toHaveLength(1);
+		expect(screen.last).toBe("Total runtime: 00:00:04 (4s)");
+	}
+);
 
-test("a narrow terminal still loses nothing to the region's own cleanup", async () => {
+ptyTest("a narrow terminal still loses nothing to the region's own cleanup", async () => {
 	// The frame is trimmed to 52 columns, so this is also a check that the region's height
 	// arithmetic survives trimming: the evidence below it must be untouched. The evidence lines
 	// are longer than the terminal and so are wrapped by it, which is why this asserts on their

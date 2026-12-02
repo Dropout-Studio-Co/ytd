@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCommand } from "../src/process.ts";
+import { envWithHome, envWithPath, writeFakeExecutable } from "./fake-exec.ts";
 
 /**
  * A unit that crashed on its final attempt must never hang the run.
@@ -30,8 +31,7 @@ function fixture(stage: "fetch" | "extract") {
 	for (const dir of [home, bin]) mkdirSync(dir, { recursive: true });
 	// Routing is resolved (and refused when unavailable) before any work starts. The unit under
 	// test is never handed to the agent, so an executable that only has to exist is enough.
-	writeFileSync(join(bin, "fixture-agent"), "#!/usr/bin/env bun\n");
-	chmodSync(join(bin, "fixture-agent"), 0o755);
+	const agent = writeFakeExecutable(bin, "fixture-agent", "");
 	const driver = join(root, "driver.ts");
 	const src = (name: string) => JSON.stringify(join(import.meta.dir, "../src", name));
 	writeFileSync(
@@ -49,7 +49,7 @@ const id = ${JSON.stringify(SOURCE)};
 const stage = ${JSON.stringify(stage)};
 // Every seeded instant is already in the past, so the abandoned lease is really expired.
 const base = Date.now() - 60_000;	const profile = (() => {
-  const selected = { agent: "fixture", model: "fixture-model", custom: { executable: ${JSON.stringify(join(bin, "fixture-agent"))}, args: ["{model}"] } };
+  const selected = { agent: "fixture", model: "fixture-model", custom: { executable: ${JSON.stringify(agent)}, args: ["{model}"] } };
   return { ...selected, routing: routingSnapshot(selected) };
 })();
 // The CLI creates this during preflight; a driver that calls the pipeline directly must too.
@@ -105,7 +105,7 @@ manifest.close();
 	return {
 		root,
 		driver,
-		env: { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}`, NO_COLOR: "1" },
+		env: { ...envWithPath(bin, envWithHome(home)), NO_COLOR: "1" },
 		cleanup: () => rmSync(root, { recursive: true, force: true })
 	};
 }

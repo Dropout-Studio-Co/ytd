@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { envWithHome } from "./fake-exec.ts";
 
 /**
  * Process-level behaviour of the real entry point.
@@ -24,7 +25,7 @@ function runCli(args: string[]) {
 		stdout: "pipe",
 		stderr: "pipe",
 		timeout: 20_000,
-		env: { ...process.env, HOME: home, TERM: "dumb", NO_COLOR: "1" }
+		env: { ...envWithHome(home), TERM: "dumb", NO_COLOR: "1" }
 	});
 	return {
 		code: child.exitCode,

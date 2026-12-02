@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { chmodSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -12,6 +12,7 @@ import {
 } from "../src/enumerate.ts";
 import { fetchTranscript, infoSections, json3ToText, transcriptPath } from "../src/fetch.ts";
 import { runCommand } from "../src/process.ts";
+import { envWithPath, writeFakeExecutable } from "./fake-exec.ts";
 
 test("caption events stay separated while segments retain literal word boundaries", () => {
 	expect(
@@ -121,11 +122,10 @@ for (const mode of [
 		try {
 			const bin = join(root, "bin");
 			mkdirSync(bin);
-			const executable = join(bin, "yt-dlp");
-			writeFileSync(
-				executable,
-				`#!${process.execPath}
-import {appendFileSync, writeFileSync} from "node:fs";
+			writeFakeExecutable(
+				bin,
+				"yt-dlp",
+				`import {appendFileSync, writeFileSync} from "node:fs";
 const mode=process.env.YTD_FETCH_MODE;
 appendFileSync(process.env.YTD_FETCH_CALLS,"call\\n");
 if(mode === "cancel") { writeFileSync(process.env.YTD_FETCH_READY,"ready"); setInterval(()=>{},1000); }
@@ -146,7 +146,6 @@ else {
 }
 `
 			);
-			chmodSync(executable, 0o755);
 			const driver = join(root, "driver.ts");
 			writeFileSync(
 				driver,
@@ -168,13 +167,12 @@ console.log(JSON.stringify({...outcome,cached,text:existsSync(path)?readFileSync
 			);
 			const child = await runCommand([process.execPath, driver], {
 				env: {
-					...process.env,
-					PATH: `${bin}:${process.env.PATH}`,
+					...envWithPath(bin),
 					YTD_FETCH_MODE: mode,
 					YTD_FETCH_CALLS: join(root, "calls"),
 					YTD_FETCH_READY: join(root, "ready")
 				},
-				timeoutMs: 10_000
+				timeoutMs: process.platform === "win32" ? 30_000 : 10_000
 			});
 			expect(child.code).toBe(0);
 			expect(child.stderr).toBe("");
@@ -212,5 +210,5 @@ console.log(JSON.stringify({...outcome,cached,text:existsSync(path)?readFileSync
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 		}
-	});
+	}, 120_000);
 }

@@ -88,8 +88,7 @@ export const CONCURRENCY: ConcurrencySettings = {
 let cachedRuntimeArgs: string[] | null = null;
 export function jsRuntimeArgs(): string[] {
 	if (cachedRuntimeArgs) return cachedRuntimeArgs;
-	const onPath = Bun.spawnSync(["which", "node"]);
-	const fromPath = onPath.exitCode === 0 ? onPath.stdout.toString().trim() : "";
+	const fromPath = Bun.which("node", { PATH: process.env.PATH }) ?? "";
 	const node = fromPath || latestNvmNode();
 	cachedRuntimeArgs = node ? ["--js-runtimes", `node:${node}`] : [];
 	return cachedRuntimeArgs;

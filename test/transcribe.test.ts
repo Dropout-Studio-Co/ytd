@@ -1,6 +1,5 @@
 import { expect, test } from "bun:test";
 import {
-	chmodSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
@@ -18,39 +17,41 @@ import {
 	resolveEngine,
 	transcribeVideo
 } from "../src/transcribe.ts";
+import { prependProcessPath, writeFakeExecutable } from "./fake-exec.ts";
 
 const id = "dQw4w9WgXcQ";
 
+function restoreEnv(key: string, value: string | undefined): void {
+	if (value === undefined) delete process.env[key];
+	else process.env[key] = value;
+}
+
 /** A fake yt-dlp that writes the audio file it was asked to produce, and counts its calls. */
-function fakeYtDlp(bin: string, options: { fail?: boolean } = {}): void {
-	writeFileSync(
-		join(bin, "yt-dlp"),
-		`#!/usr/bin/env bun
-import {appendFileSync, writeFileSync} from "node:fs";
+function fakeYtDlp(bin: string, options: { fail?: boolean } = {}): string {
+	return writeFakeExecutable(
+		bin,
+		"yt-dlp",
+		`import {appendFileSync, writeFileSync} from "node:fs";
 appendFileSync(process.env.YTD_TRANSCRIBE_CALLS,"yt-dlp\\n");
 const args=process.argv.slice(2), template=args[args.indexOf("-o")+1];
 if (${options.fail ? "true" : "false"}) { console.error("ERROR: ffmpeg not found"); process.exit(1); }
 writeFileSync(template.replace("%(ext)s","wav"),Buffer.alloc(1024));
 `
 	);
-	chmodSync(join(bin, "yt-dlp"), 0o755);
 }
 
 /** A fake whisper.cpp engine: writes the `-of` text file with timestamped segments. */
 function fakeWhisper(bin: string, options: { exitCode?: number; empty?: boolean } = {}): string {
-	const executable = join(bin, "whisper-cli");
-	writeFileSync(
-		executable,
-		`#!/usr/bin/env bun
-import {appendFileSync, writeFileSync} from "node:fs";
+	return writeFakeExecutable(
+		bin,
+		"whisper-cli",
+		`import {appendFileSync, writeFileSync} from "node:fs";
 appendFileSync(process.env.YTD_TRANSCRIBE_CALLS,"whisper\\n");
 const args=process.argv.slice(2), out=args[args.indexOf("-of")+1];
 writeFileSync(out+".txt",${options.empty ? '""' : '"[00:00:00.000 --> 00:00:04.000]  Recover the knowledge.\\n[00:00:04.000 --> 00:00:08.000]  Then publish it.\\n"'});
 process.exit(${options.exitCode ?? 0});
 `
 	);
-	chmodSync(executable, 0o755);
-	return executable;
 }
 
 function fixture(): {
@@ -59,14 +60,19 @@ function fixture(): {
 	cache: string;
 	calls: () => string[];
 	model: string;
+	restore: () => void;
 } {
 	const root = mkdtempSync(join(tmpdir(), "ytd-transcribe-"));
 	const bin = join(root, "bin");
 	mkdirSync(bin);
 	const model = join(bin, "model.bin");
 	writeFileSync(model, "model");
+	const previous = {
+		calls: process.env.YTD_TRANSCRIBE_CALLS,
+		ready: process.env.YTD_TRANSCRIBE_READY
+	};
+	const restorePath = prependProcessPath(bin);
 	process.env.YTD_TRANSCRIBE_CALLS = join(root, "calls");
-	process.env.PATH = `${bin}:${process.env.PATH}`;
 	return {
 		root,
 		bin,
@@ -75,7 +81,12 @@ function fixture(): {
 		calls: () =>
 			existsSync(join(root, "calls"))
 				? readFileSync(join(root, "calls"), "utf8").trim().split("\n")
-				: []
+				: [],
+		restore: () => {
+			restorePath();
+			restoreEnv("YTD_TRANSCRIBE_CALLS", previous.calls);
+			restoreEnv("YTD_TRANSCRIBE_READY", previous.ready);
+		}
 	};
 }
 
@@ -128,9 +139,10 @@ test("a configured engine recovers speech, labels its provenance and caches it",
 			readdirSync(join(f.cache, "videos")).filter((name) => name.startsWith(".transcribe-"))
 		).toEqual([]);
 	} finally {
+		f.restore();
 		rmSync(f.root, { recursive: true, force: true });
 	}
-});
+}, 120_000);
 
 test("a failed download or inference leaves the video captionless and cleans its scratch audio", async () => {
 	for (const failure of ["download", "engine", "empty"] as const) {
@@ -158,24 +170,24 @@ test("a failed download or inference leaves the video captionless and cleans its
 				readdirSync(join(f.cache, "videos")).filter((name) => name.startsWith(".transcribe-"))
 			).toEqual([]);
 		} finally {
+			f.restore();
 			rmSync(f.root, { recursive: true, force: true });
 		}
 	}
-});
+}, 120_000);
 
 test("cancellation stops the download and removes the scratch directory", async () => {
 	const f = fixture();
 	try {
-		writeFileSync(
-			join(f.bin, "yt-dlp"),
-			`#!/usr/bin/env bun
-import {appendFileSync, writeFileSync} from "node:fs";
+		writeFakeExecutable(
+			f.bin,
+			"yt-dlp",
+			`import {appendFileSync, writeFileSync} from "node:fs";
 appendFileSync(process.env.YTD_TRANSCRIBE_CALLS,"yt-dlp\\n");
 writeFileSync(process.env.YTD_TRANSCRIBE_READY,"ready");
 setInterval(()=>{},1000);
 `
 		);
-		chmodSync(join(f.bin, "yt-dlp"), 0o755);
 		const command = fakeWhisper(f.bin);
 		const resolved = resolveEngine({ command, model: f.model });
 		if (!resolved.ok) throw new Error(resolved.reason);
@@ -194,6 +206,7 @@ setInterval(()=>{},1000);
 			readdirSync(join(f.cache, "videos")).filter((name) => name.startsWith(".transcribe-"))
 		).toEqual([]);
 	} finally {
+		f.restore();
 		rmSync(f.root, { recursive: true, force: true });
 	}
-});
+}, 120_000);

@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
-import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runCommand } from "../src/process.ts";
 import { scratchDir } from "./scratch.ts";
+import { envWithHome, envWithPath, writeFakeExecutable } from "./fake-exec.ts";
 
 /**
  * Integrated scale verification: 100, 1,000 and 10,000 videos through the real pipeline.
@@ -34,21 +35,28 @@ for (let i = 0; i < Number(process.env.YTD_SCALE_ROWS); i++) {
 }
 `;
 
-function fixture(): { root: string; driver: string; cleanup: () => void } {
+function fixture(): {
+	root: string;
+	bin: string;
+	agent: string;
+	driver: string;
+	cleanup: () => void;
+} {
 	const root = scratchDir("ytd-pipeline-scale-");
 	const bin = join(root, "bin");
 	const home = join(root, "home");
 	mkdirSync(bin, { recursive: true });
 	mkdirSync(home, { recursive: true });
-	writeFileSync(join(bin, "yt-dlp"), fakeListing);
-	chmodSync(join(bin, "yt-dlp"), 0o755);
+	writeFakeExecutable(bin, "yt-dlp", fakeListing);
 	// Routing identity is resolved from the configured executable, even though the model call it
 	// would make is injected here, so the fixture needs a real binary at that path.
-	writeFileSync(
-		join(bin, "scale-agent"),
-		"#!/usr/bin/env bun\nawait Bun.stdin.text();\nconsole.log(JSON.stringify({ candidates: [], halalNotes: [] }));\n"
+	const agent = writeFakeExecutable(
+		bin,
+		"scale-agent",
+		`await Bun.stdin.text();
+console.log(JSON.stringify({ candidates: [], halalNotes: [] }));
+`
 	);
-	chmodSync(join(bin, "scale-agent"), 0o755);
 	const driver = join(root, "driver.ts");
 	const src = (name: string) => JSON.stringify(join(import.meta.dir, "../src", name));
 	writeFileSync(
@@ -288,6 +296,8 @@ manifest.close();
 	);
 	return {
 		root,
+		bin,
+		agent,
 		driver,
 		cleanup: () => rmSync(root, { recursive: true, force: true })
 	};
@@ -299,11 +309,9 @@ async function run(size: number) {
 	try {
 		const result = await runCommand([process.execPath, f.driver], {
 			env: {
-				...process.env,
-				HOME: join(f.root, "home"),
-				PATH: `${join(f.root, "bin")}:${process.env.PATH}`,
+				...envWithPath(f.bin, envWithHome(join(f.root, "home"))),
 				YTD_SCALE_ROWS: String(size),
-				YTD_SCALE_AGENT: join(f.root, "bin", "scale-agent"),
+				YTD_SCALE_AGENT: f.agent,
 				YTD_SCALE_OUT: outPath
 			},
 			timeoutMs: 600_000

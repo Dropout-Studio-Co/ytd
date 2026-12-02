@@ -34,6 +34,8 @@ jobs:
 
       - name: Set up Bun and install dependencies
         uses: ./.github/actions/setup
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
 
       - name: Scan the change range for secrets
         run: |
@@ -93,9 +95,13 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   types-and-tests:
-    name: Types and tests
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+    name: Types and tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -104,17 +110,25 @@ jobs:
 
       - name: Set up Bun and install dependencies
         uses: ./.github/actions/setup
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
 
       - name: Typecheck
+        shell: bash
         run: bun run check
 
       - name: Test
+        shell: bash
         run: bun run test
 
   smoke:
-    name: CLI smoke
-    runs-on: ubuntu-latest
+    name: CLI smoke (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -123,11 +137,15 @@ jobs:
 
       - name: Set up Bun and install dependencies
         uses: ./.github/actions/setup
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
 
       # ytd has no bundle step: package.json's `bin` points at src/cli.ts, which Bun executes
       # directly. The meaningful stand-in for a build is the real entry point booting and
       # printing its usage, which proves the module graph loads and the argument parser runs.
+      # Git Bash keeps `set -euo pipefail` and the here-string working on windows-latest.
       - name: Boot the CLI
+        shell: bash
         run: |
           set -euo pipefail
           output="$(bun run --bun src/cli.ts --help)"

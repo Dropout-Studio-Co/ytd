@@ -1,9 +1,10 @@
 import { expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCommand } from "../src/process.ts";
 import { metadataDetail, readSingleMetadata, type enumerate } from "../src/enumerate.ts";
+import { envWithPath, writeFakeExecutable } from "./fake-exec.ts";
 
 const channel = "https://www.youtube.com/@fixture";
 const video = (id: string, creator: string) => ({
@@ -25,11 +26,10 @@ interface Response {
 async function fixture(responses: Record<string, Response>, url = channel, cancel = false) {
 	const root = mkdtempSync(join(tmpdir(), "ytd-enumerate-"));
 	try {
-		const executable = join(root, "yt-dlp");
-		writeFileSync(
-			executable,
-			`#!/usr/bin/env bun
-import {appendFileSync, readFileSync} from "node:fs";
+		writeFakeExecutable(
+			root,
+			"yt-dlp",
+			`import {appendFileSync, readFileSync} from "node:fs";
 const args=process.argv.slice(2);
 appendFileSync(process.env.YTD_LISTING_CALLS,JSON.stringify(args)+"\\n");
 const response=JSON.parse(readFileSync(process.env.YTD_LISTING_RESPONSES,"utf8"))[args.at(-1)];
@@ -40,7 +40,6 @@ if(response.stderr) console.error(response.stderr);
 process.exit(response.code ?? 0);
 `
 		);
-		chmodSync(executable, 0o755);
 		const source = join(import.meta.dir, "../src/enumerate.ts");
 		const data = join(root, "responses.json");
 		const calls = join(root, "calls.jsonl");
@@ -62,13 +61,12 @@ finally {clearInterval(timer);}`,
 			],
 			{
 				env: {
-					...process.env,
-					PATH: `${root}:${process.env.PATH}`,
+					...envWithPath(root),
 					YTD_LISTING_RESPONSES: data,
 					YTD_LISTING_CALLS: calls,
 					YTD_LISTING_CANCEL: cancel ? "1" : ""
 				},
-				timeoutMs: 5000
+				timeoutMs: process.platform === "win32" ? 30_000 : 5000
 			}
 		);
 		return {
@@ -104,7 +102,7 @@ test("channels without an optional videos or Shorts tab succeed with an empty ta
 		expect(result.listing?.perTab).toEqual({ [other]: 1, [tab]: 0 });
 		expect(result.listing?.listingFailures).toEqual([]);
 	}
-});
+}, 60_000);
 
 test("missing-tab handling retains genuine failures, partial rows and additional errors", async () => {
 	for (const response of [
@@ -122,7 +120,7 @@ test("missing-tab handling retains genuine failures, partial rows and additional
 		expect(result.listing?.items[0].id).toBe(first.id);
 		if (response.rows) expect(result.listing?.items[1].id).toBe(second.id);
 	}
-});
+}, 60_000);
 
 test("channel tabs deduplicate identities while retaining distinct creators", async () => {
 	const result = await fixture({
@@ -136,7 +134,7 @@ test("channel tabs deduplicate identities while retaining distinct creators", as
 		[third.id, "Carol"]
 	]);
 	expect(result.listing?.listingFailures).toEqual([]);
-});
+}, 60_000);
 
 test("playlists enumerate once directly and keep mixed creators", async () => {
 	const playlist = "https://www.youtube.com/playlist?list=PLfixture";
@@ -148,7 +146,7 @@ test("playlists enumerate once directly and keep mixed creators", async () => {
 	}
 	const failed = await fixture({ [playlist]: { stderr: absent("shorts"), code: 1 } }, playlist);
 	expect(failed.listing?.listingFailures).toEqual(["playlist: listing failed"]);
-});
+}, 60_000);
 
 test("malformed listing rows are reported without dropping confirmed videos", async () => {
 	const result = await fixture({
@@ -161,7 +159,7 @@ test("malformed listing rows are reported without dropping confirmed videos", as
 		"videos: malformed listing row",
 		"videos: malformed listing row"
 	]);
-});
+}, 60_000);
 
 test("video URL variants invoke only the canonical single-video lookup", async () => {
 	const canonical = "https://www.youtube.com/watch?v=aaaaaaaaaaa";
@@ -181,7 +179,7 @@ test("video URL variants invoke only the canonical single-video lookup", async (
 		expect(result.calls[0]).toContain("--no-playlist");
 		expect(result.calls[0].at(-1)).toBe(canonical);
 	}
-});
+}, 60_000);
 
 test("single-video metadata failures preserve the requested identity for fetch retry", async () => {
 	const url = "https://www.youtube.com/watch?v=aaaaaaaaaaa";
@@ -195,7 +193,7 @@ test("single-video metadata failures preserve the requested identity for fetch r
 	// The failed lookup is still reported as a failed lookup, not as a clean listing: the
 	// inventory stays a partial one and fetching still retries the requested identity.
 	expect(result.listing?.items).toHaveLength(1);
-});
+}, 60_000);
 
 /**
  * The metadata lookup's failure modes, driven through the real reader.
@@ -275,4 +273,4 @@ test("cancelling a channel listing stops enumeration before the next tab", async
 	expect(result.code).toBe(1);
 	expect(result.stderr).toContain("Listing cancelled");
 	expect(result.calls).toHaveLength(1);
-});
+}, 60_000);

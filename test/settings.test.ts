@@ -80,7 +80,8 @@ test("versioned atomic settings preserve Unicode and reject corrupt files", () =
 	};
 	saveSettings(config, path);
 	expect(loadSettings(path)).toEqual(config);
-	expect(statSync(path).mode & 0o777).toBe(0o600);
+	// Windows NTFS does not represent POSIX permission bits.
+	if (process.platform !== "win32") expect(statSync(path).mode & 0o777).toBe(0o600);
 	writeFileSync(path, "corrupt");
 	expect(() => loadSettings(path)).toThrow();
 	expect(readFileSync(path, "utf8")).toBe("corrupt");

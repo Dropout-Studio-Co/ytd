@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DiscoveryLog, discoveryPaths } from "../src/discovery.ts";
@@ -11,6 +11,7 @@ import {
 	sourceAliases,
 	type VideoItem
 } from "../src/enumerate.ts";
+import { envWithPath, writeFakeExecutable } from "./fake-exec.ts";
 
 const channel = "https://www.youtube.com/@fixture";
 const source = join(import.meta.dir, "../src/enumerate.ts");
@@ -22,17 +23,14 @@ const processSource = join(import.meta.dir, "../src/process.ts");
  * tab that genuinely failed.
  */
 function stub(root: string, rows: number, options: { refuseShorts?: boolean } = {}): string {
-	const executable = join(root, "yt-dlp");
-	writeFileSync(
-		executable,
-		`#!/usr/bin/env bun
-const url=process.argv.at(-1);
+	return writeFakeExecutable(
+		root,
+		"yt-dlp",
+		`const url=process.argv.at(-1);
 if (url.endsWith("/shorts")) { if (${options.refuseShorts ? "true" : "false"}) process.exit(1); process.exit(0); }
 for (let i=0;i<${rows};i++) console.log(JSON.stringify({id:("v"+String(i)).padStart(11,"0"),title:"Video "+i,channel:"Fixture",channel_url:"https://www.youtube.com/@fixture"}));
 `
 	);
-	chmodSync(executable, 0o755);
-	return executable;
 }
 
 async function driver(
@@ -49,7 +47,7 @@ import {runCommand} from ${JSON.stringify(processSource)};
 ${body}`,
 			url
 		],
-		{ env: { ...process.env, PATH: `${root}:${process.env.PATH}` }, timeoutMs: 120_000 }
+		{ env: envWithPath(root), timeoutMs: 120_000 }
 	);
 }
 
@@ -225,7 +223,7 @@ console.log(JSON.stringify({discovered:discovered.discovered,held,after:limiter.
 limiter.close();`,
 				channel
 			],
-			{ env: { ...process.env, PATH: `${root}:${process.env.PATH}` }, timeoutMs: 120_000 }
+			{ env: envWithPath(root), timeoutMs: 120_000 }
 		);
 		expect(result.stderr).toBe("");
 		expect(result.code).toBe(0);

@@ -16,6 +16,12 @@ import { visibleLength } from "../src/ui.ts";
 const fixture = join(import.meta.dir, "ui-pty-fixture.ts");
 
 /**
+ * `Bun.Terminal` is POSIX-only, so the real-PTY suites are skipped explicitly on Windows and
+ * execute in full on Linux and macOS.
+ */
+const ptyTest = test.skipIf(process.platform === "win32");
+
+/**
  * The environment of a real terminal, rather than the one a redirected log would carry.
  *
  * `NO_COLOR`, `CI` or `TERM=dumb` in the ambient environment would make this a plain run, and a
@@ -207,242 +213,268 @@ function sequences(output: string): string[] {
 	return found;
 }
 
-test("a genuine pseudoterminal is detected, and the live line is styled without touching the cursor", async () => {
-	const run = live(["progress"]);
-	try {
-		// Detection, not an override: a real TTY is what turns styling on, and the width the
-		// process reports is the terminal's, not an assumed default.
-		await run.waitFor("[[detect styled=true color=true");
-		expect(run.text()).toContain("width=100");
-		run.advance();
-		await run.waitFor("[[progress=3]]");
-		const output = run.text();
-		// The throttled line arrived, leading with the dominant activity.
-		expect(lineWith(output, "Fetching")).toContain("Fetching");
-		expect(output.match(/Fetching/g)?.length).toBeGreaterThanOrEqual(3);
-		// Real colour reached a real terminal.
-		expect(sequences(output).length).toBeGreaterThan(0);
-		// Colour only: every escape the renderer emitted is an SGR attribute. Nothing it writes
-		// can move the cursor, hide it, clear the screen or enter an alternate buffer, so a
-		// warning or another writer can never corrupt a line in flight.
-		for (const sequence of sequences(output)) expect(sequence.endsWith("m")).toBe(true);
-		expect(output).not.toContain("\u001b[?25l");
-		expect(output).not.toContain("\u001b[?1049h");
-		// The terminal was given line ends, so a live reader sees whole lines, never a fragment.
-		expect(output).toContain("\r\n");
-		expect(await run.exited).toBe(0);
-	} finally {
-		await run.dispose();
-	}
-}, 30_000);
-
-test("a warning carrying external text cannot reach a real terminal as a command, and a long diagnostic arrives whole", async () => {
-	const run = live(["warn", "fail"]);
-	try {
-		await run.waitFor("[[detect styled=true");
-		run.advance();
-		await run.waitFor("[[warned]]");
-		const warned = run.text();
-		// The listing failure's own words survived...
-		expect(warned).toContain("Listing warning: unrelated");
-		expect(warned).toContain("end");
-		// ...and the sequences it carried were removed rather than passed through, so a title
-		// cannot erase a display or retitle an operator's window.
-		expect(warned).not.toContain("\u001b[2J");
-		expect(warned).not.toContain("\u001b]0;");
-		expect(warned).not.toContain("\u0007");
-		expect(sequences(warned).filter((sequence) => !sequence.endsWith("m"))).toEqual([]);
-		run.advance();
-		await run.waitFor("[[failed words=240]]");
-		// A diagnostic longer than one terminal line is delivered in full: every word is still
-		// there, and the omission line the renderer reserves for its extreme ceiling is absent.
-		const failed = run.text();
-		expect(failed.match(/Diagnostic/g)?.length).toBe(240);
-		expect(failed).not.toContain("further characters omitted");
-		expect(sequences(failed).filter((sequence) => !sequence.endsWith("m"))).toEqual([]);
-		expect(await run.exited).toBe(0);
-	} finally {
-		await run.dispose();
-	}
-}, 30_000);
-test("a real resize reaches the renderer, which re-trims the live line to the terminal it now has", async () => {
-	// `resizeTo` is the width the test changes the terminal to before the fixture renders, so the
-	// line it reports back is the one a resized terminal would actually have received.
-	const measure = async (cols: number, resizeTo?: number): Promise<string> => {
-		const run = live(resizeTo === undefined ? ["resize"] : ["resize-wait"], { cols });
+ptyTest(
+	"a genuine pseudoterminal is detected, and the live line is styled without touching the cursor",
+	async () => {
+		const run = live(["progress"]);
 		try {
-			await run.waitFor("[[detect styled=true");
-			expect(run.text()).toContain(`width=${cols}`);
-			if (resizeTo === undefined) {
-				run.advance();
-				await run.waitFor("[[resized width=");
-			} else {
-				run.terminal.resize(resizeTo, 30);
-				run.advance();
-				await run.waitFor(`[[resized width=${resizeTo}]]`);
-			}
-			// The width reported is the terminal's current width, not the one it started with.
-			expect(run.text()).toContain(`[[resized width=${resizeTo ?? cols}]]`);
-			// The line is written after the width it was trimmed to, so the step is only finished
-			// once its own closing marker has arrived. Reading earlier would race the writer.
-			await run.waitFor("[[done]]");
+			// Detection, not an override: a real TTY is what turns styling on, and the width the
+			// process reports is the terminal's, not an assumed default.
+			await run.waitFor("[[detect styled=true color=true");
+			expect(run.text()).toContain("width=100");
+			run.advance();
+			await run.waitFor("[[progress=3]]");
+			const output = run.text();
+			// The throttled line arrived, leading with the dominant activity.
+			expect(lineWith(output, "Fetching")).toContain("Fetching");
+			expect(output.match(/Fetching/g)?.length).toBeGreaterThanOrEqual(3);
+			// Real colour reached a real terminal.
+			expect(sequences(output).length).toBeGreaterThan(0);
+			// Colour only: every escape the renderer emitted is an SGR attribute. Nothing it writes
+			// can move the cursor, hide it, clear the screen or enter an alternate buffer, so a
+			// warning or another writer can never corrupt a line in flight.
+			for (const sequence of sequences(output)) expect(sequence.endsWith("m")).toBe(true);
+			expect(output).not.toContain("\u001b[?25l");
+			expect(output).not.toContain("\u001b[?1049h");
+			// The terminal was given line ends, so a live reader sees whole lines, never a fragment.
+			expect(output).toContain("\r\n");
 			expect(await run.exited).toBe(0);
-			return lineWith(run.text(), "Extracting");
 		} finally {
 			await run.dispose();
 		}
-	};
-	// A terminal resized mid-run: the same renderer, told by the terminal rather than by polling.
-	const trimmed = await measure(100, 40);
-	// Trimmed to the width it now has, and still true: the phase it leads with survives.
-	expect(visibleLength(trimmed)).toBeLessThanOrEqual(40);
-	expect(trimmed).toContain("Extracting");
-	// The identical line on a wider terminal keeps more of itself, which is what "trimmed"
-	// means: the tail was dropped to fit, not the whole line replaced.
-	const wide = await measure(100);
-	expect(visibleLength(wide)).toBeGreaterThan(visibleLength(trimmed));
-}, 45_000);
+	},
+	30_000
+);
 
-test("the live region redraws one bounded area in place, with a real bar, and a warning is printed over an erased region", async () => {
-	const run = live(["dashboard"], { cols: 100, rows: 30 });
-	try {
-		await run.waitFor("[[detect styled=true");
-		run.advance();
-		await run.waitFor("[[closed]]");
-		expect(await run.exited).toBe(0);
-		const output = run.text();
-		expect(output).toContain("[[live=true]]");
-
-		// In place, not appended. Each redraw moves the cursor back up into the region and erases
-		// from there, and the distance it moves is exactly the height the region occupied at that
-		// moment — which is what makes the erase land on the region and not on an operator's output.
-		let height = 0;
-		let erased = false;
-		for (const write of regionWrites(output)) {
-			const region = write.frame.startsWith("YTD");
-			if (write.up === null) expect(erased || height === 0).toBe(true);
-			else {
-				expect(erased).toBe(false);
-				expect(write.up).toBe(height - 1);
-			}
-			if (region) {
-				height = write.frame.split("\n").length;
-				erased = false;
-			} else {
-				height = 0;
-				erased = true;
-			}
-		}
-		// Two full redraws of the same region, each starting at its own top line — the identity
-		// line is what proves a frame is a frame and not a continuation of the one before it.
-		const painted = regionFrames(output);
-		const distinct = painted.filter((frame, index) => painted.indexOf(frame) === index);
-		expect(distinct.length).toBeGreaterThanOrEqual(2);
-		for (const frame of painted)
-			expect(frame.split("\n")[0]).toContain("YTD  /  KNOWLEDGE INGESTION");
-
-		// A real bar, from real counts: partly filled while 12 of 20 are done...
-		const first = painted[0]!;
-		expect(first).toContain("12/20 extracted");
-		expect(first).toContain("\u2588");
-		expect(first).toContain("\u2591");
-		expect(first).toContain("Fetching transcripts");
-		expect(first).toContain("\u2713 Discovery");
-		expect(first).toContain("\u25c9 Extraction");
-		expect(first).toContain("0 errors");
-		// ...and full once all 20 are, with the dominant activity having moved on. The filled run
-		// only ever grows with completed work, so the newer frame's is strictly longer.
-		const full = painted.find((frame) => frame.includes("20/20 extracted"));
-		expect(full).toBeTruthy();
-		expect(full).toContain("Extracting knowledge");
-		expect(full).not.toContain("\u2591");
-		const filled = (frame: string): number => frame.split("\u2588").length - 1;
-		expect(filled(full!)).toBeGreaterThan(filled(first));
-
-		// Bounded: the region never occupies the terminal's last line, and no line of it may be
-		// wider than the terminal — a wrapped line would break the height the cursor moves by.
-		for (const frame of painted) {
-			expect(frame.split("\n").length).toBeLessThan(30);
-			for (const line of frame.split("\n")) expect(visibleLength(line)).toBeLessThanOrEqual(100);
-		}
-
-		// The warning was printed into clean space: the region was erased, the diagnostic printed,
-		// and the region redrawn beneath it. A live interface that hid a warning, or overwrote it
-		// with a frame, would fail here.
-		const warned = output.indexOf("Listing warning: single: metadata lookup exited unsuccessfully");
-		expect(warned).toBeGreaterThan(0);
-		expect(output.lastIndexOf("\u001b[J", warned)).toBeGreaterThan(
-			output.lastIndexOf("YTD", warned)
-		);
-		expect(output.indexOf("YTD", warned)).toBeGreaterThan(warned);
-
-		// Cleanup: the region is gone before the session's own closing output, so nothing is left
-		// drawn and no timer is left to draw it.
-		expect(output.lastIndexOf("YTD")).toBeLessThan(output.indexOf("[[closed]]"));
-	} finally {
-		await run.dispose();
-	}
-}, 30_000);
-
-test("a narrow or short terminal loses the region's optional lines rather than scrolling it, and an unsupported one gets no region at all", async () => {
-	const render = async (cols: number, rows: number): Promise<string> => {
-		const run = live(["dashboard"], { cols, rows });
+ptyTest(
+	"a warning carrying external text cannot reach a real terminal as a command, and a long diagnostic arrives whole",
+	async () => {
+		const run = live(["warn", "fail"]);
 		try {
-			await run.waitFor("[[detect styled=");
+			await run.waitFor("[[detect styled=true");
+			run.advance();
+			await run.waitFor("[[warned]]");
+			const warned = run.text();
+			// The listing failure's own words survived...
+			expect(warned).toContain("Listing warning: unrelated");
+			expect(warned).toContain("end");
+			// ...and the sequences it carried were removed rather than passed through, so a title
+			// cannot erase a display or retitle an operator's window.
+			expect(warned).not.toContain("\u001b[2J");
+			expect(warned).not.toContain("\u001b]0;");
+			expect(warned).not.toContain("\u0007");
+			expect(sequences(warned).filter((sequence) => !sequence.endsWith("m"))).toEqual([]);
+			run.advance();
+			await run.waitFor("[[failed words=240]]");
+			// A diagnostic longer than one terminal line is delivered in full: every word is still
+			// there, and the omission line the renderer reserves for its extreme ceiling is absent.
+			const failed = run.text();
+			expect(failed.match(/Diagnostic/g)?.length).toBe(240);
+			expect(failed).not.toContain("further characters omitted");
+			expect(sequences(failed).filter((sequence) => !sequence.endsWith("m"))).toEqual([]);
+			expect(await run.exited).toBe(0);
+		} finally {
+			await run.dispose();
+		}
+	},
+	30_000
+);
+ptyTest(
+	"a real resize reaches the renderer, which re-trims the live line to the terminal it now has",
+	async () => {
+		// `resizeTo` is the width the test changes the terminal to before the fixture renders, so the
+		// line it reports back is the one a resized terminal would actually have received.
+		const measure = async (cols: number, resizeTo?: number): Promise<string> => {
+			const run = live(resizeTo === undefined ? ["resize"] : ["resize-wait"], { cols });
+			try {
+				await run.waitFor("[[detect styled=true");
+				expect(run.text()).toContain(`width=${cols}`);
+				if (resizeTo === undefined) {
+					run.advance();
+					await run.waitFor("[[resized width=");
+				} else {
+					run.terminal.resize(resizeTo, 30);
+					run.advance();
+					await run.waitFor(`[[resized width=${resizeTo}]]`);
+				}
+				// The width reported is the terminal's current width, not the one it started with.
+				expect(run.text()).toContain(`[[resized width=${resizeTo ?? cols}]]`);
+				// The line is written after the width it was trimmed to, so the step is only finished
+				// once its own closing marker has arrived. Reading earlier would race the writer.
+				await run.waitFor("[[done]]");
+				expect(await run.exited).toBe(0);
+				return lineWith(run.text(), "Extracting");
+			} finally {
+				await run.dispose();
+			}
+		};
+		// A terminal resized mid-run: the same renderer, told by the terminal rather than by polling.
+		const trimmed = await measure(100, 40);
+		// Trimmed to the width it now has, and still true: the phase it leads with survives.
+		expect(visibleLength(trimmed)).toBeLessThanOrEqual(40);
+		expect(trimmed).toContain("Extracting");
+		// The identical line on a wider terminal keeps more of itself, which is what "trimmed"
+		// means: the tail was dropped to fit, not the whole line replaced.
+		const wide = await measure(100);
+		expect(visibleLength(wide)).toBeGreaterThan(visibleLength(trimmed));
+	},
+	45_000
+);
+
+ptyTest(
+	"the live region redraws one bounded area in place, with a real bar, and a warning is printed over an erased region",
+	async () => {
+		const run = live(["dashboard"], { cols: 100, rows: 30 });
+		try {
+			await run.waitFor("[[detect styled=true");
 			run.advance();
 			await run.waitFor("[[closed]]");
 			expect(await run.exited).toBe(0);
-			return run.text();
+			const output = run.text();
+			expect(output).toContain("[[live=true]]");
+
+			// In place, not appended. Each redraw moves the cursor back up into the region and erases
+			// from there, and the distance it moves is exactly the height the region occupied at that
+			// moment — which is what makes the erase land on the region and not on an operator's output.
+			let height = 0;
+			let erased = false;
+			for (const write of regionWrites(output)) {
+				const region = write.frame.startsWith("YTD");
+				if (write.up === null) expect(erased || height === 0).toBe(true);
+				else {
+					expect(erased).toBe(false);
+					expect(write.up).toBe(height - 1);
+				}
+				if (region) {
+					height = write.frame.split("\n").length;
+					erased = false;
+				} else {
+					height = 0;
+					erased = true;
+				}
+			}
+			// Two full redraws of the same region, each starting at its own top line — the identity
+			// line is what proves a frame is a frame and not a continuation of the one before it.
+			const painted = regionFrames(output);
+			const distinct = painted.filter((frame, index) => painted.indexOf(frame) === index);
+			expect(distinct.length).toBeGreaterThanOrEqual(2);
+			for (const frame of painted)
+				expect(frame.split("\n")[0]).toContain("YTD  /  KNOWLEDGE INGESTION");
+
+			// A real bar, from real counts: partly filled while 12 of 20 are done...
+			const first = painted[0]!;
+			expect(first).toContain("12/20 extracted");
+			expect(first).toContain("\u2588");
+			expect(first).toContain("\u2591");
+			expect(first).toContain("Fetching transcripts");
+			expect(first).toContain("\u2713 Discovery");
+			expect(first).toContain("\u25c9 Extraction");
+			expect(first).toContain("0 errors");
+			// ...and full once all 20 are, with the dominant activity having moved on. The filled run
+			// only ever grows with completed work, so the newer frame's is strictly longer.
+			const full = painted.find((frame) => frame.includes("20/20 extracted"));
+			expect(full).toBeTruthy();
+			expect(full).toContain("Extracting knowledge");
+			expect(full).not.toContain("\u2591");
+			const filled = (frame: string): number => frame.split("\u2588").length - 1;
+			expect(filled(full!)).toBeGreaterThan(filled(first));
+
+			// Bounded: the region never occupies the terminal's last line, and no line of it may be
+			// wider than the terminal — a wrapped line would break the height the cursor moves by.
+			for (const frame of painted) {
+				expect(frame.split("\n").length).toBeLessThan(30);
+				for (const line of frame.split("\n")) expect(visibleLength(line)).toBeLessThanOrEqual(100);
+			}
+
+			// The warning was printed into clean space: the region was erased, the diagnostic printed,
+			// and the region redrawn beneath it. A live interface that hid a warning, or overwrote it
+			// with a frame, would fail here.
+			const warned = output.indexOf(
+				"Listing warning: single: metadata lookup exited unsuccessfully"
+			);
+			expect(warned).toBeGreaterThan(0);
+			expect(output.lastIndexOf("\u001b[J", warned)).toBeGreaterThan(
+				output.lastIndexOf("YTD", warned)
+			);
+			expect(output.indexOf("YTD", warned)).toBeGreaterThan(warned);
+
+			// Cleanup: the region is gone before the session's own closing output, so nothing is left
+			// drawn and no timer is left to draw it.
+			expect(output.lastIndexOf("YTD")).toBeLessThan(output.indexOf("[[closed]]"));
 		} finally {
 			await run.dispose();
 		}
-	};
-	const wide = regionFrames(await render(100, 30));
-	for (const frame of wide)
-		for (const line of frame.split("\n")) expect(visibleLength(line)).toBeLessThanOrEqual(100);
-	// A narrow terminal keeps the frame true rather than letting it wrap: it still identifies
-	// itself, still names the activity, and still carries the measurements.
-	const narrow = regionFrames(await render(52, 30));
-	expect(narrow.length).toBeGreaterThan(0);
-	for (const frame of narrow) {
-		expect(frame).toContain("YTD  /  KNOWLEDGE INGESTION");
-		expect(frame).toContain("extracted");
-		for (const line of frame.split("\n")) expect(visibleLength(line)).toBeLessThanOrEqual(52);
-	}
-	// A short terminal drops the least important lines — the dividers, then the source and model
-	// context — instead of overflowing into the screen's last row.
-	const short = regionFrames(await render(100, 8));
-	expect(short.length).toBeGreaterThan(0);
-	for (const frame of short) {
-		expect(frame.split("\n").length).toBeLessThanOrEqual(7);
-		expect(frame).toContain("YTD  /  KNOWLEDGE INGESTION");
-		expect(frame).not.toContain("SOURCE");
-	}
-	// Below the width the renderer supports, the region is not attempted at all: a terminal that
-	// narrow gets plain text, with no cursor movement to corrupt and no half-laid-out frame.
-	const unsupported = await render(36, 30);
-	expect(unsupported).toContain("[[live=false]]");
-	expect(unsupported).not.toContain("\u001b");
-}, 45_000);
+	},
+	30_000
+);
 
-test("plain output is the renderer's independent escape hatch, and a live terminal does not width-limit it", async () => {
-	const run = live(["progress"], { cols: 40, env: { YTD_UI: "plain" } });
-	try {
-		await run.waitFor("[[detect styled=false color=false");
-		expect(run.text()).toContain("width=40");
-		run.advance();
-		await run.waitFor("[[progress=3]]");
-		const output = run.text();
-		// Independently disableable in a genuine terminal that would otherwise be styled: not one
-		// byte of escape reaches it.
-		expect(output).not.toContain("\u001b");
-		// The same facts, unstyled: a redirected log is not bounded by a terminal's width, and a
-		// log that silently dropped fields would be worse than a long line.
-		const line = lineWith(output, "Fetching");
-		expect(line).toContain("fetched");
-		expect(visibleLength(line)).toBeGreaterThan(40);
-		expect(await run.exited).toBe(0);
-	} finally {
-		await run.dispose();
-	}
-}, 30_000);
+ptyTest(
+	"a narrow or short terminal loses the region's optional lines rather than scrolling it, and an unsupported one gets no region at all",
+	async () => {
+		const render = async (cols: number, rows: number): Promise<string> => {
+			const run = live(["dashboard"], { cols, rows });
+			try {
+				await run.waitFor("[[detect styled=");
+				run.advance();
+				await run.waitFor("[[closed]]");
+				expect(await run.exited).toBe(0);
+				return run.text();
+			} finally {
+				await run.dispose();
+			}
+		};
+		const wide = regionFrames(await render(100, 30));
+		for (const frame of wide)
+			for (const line of frame.split("\n")) expect(visibleLength(line)).toBeLessThanOrEqual(100);
+		// A narrow terminal keeps the frame true rather than letting it wrap: it still identifies
+		// itself, still names the activity, and still carries the measurements.
+		const narrow = regionFrames(await render(52, 30));
+		expect(narrow.length).toBeGreaterThan(0);
+		for (const frame of narrow) {
+			expect(frame).toContain("YTD  /  KNOWLEDGE INGESTION");
+			expect(frame).toContain("extracted");
+			for (const line of frame.split("\n")) expect(visibleLength(line)).toBeLessThanOrEqual(52);
+		}
+		// A short terminal drops the least important lines — the dividers, then the source and model
+		// context — instead of overflowing into the screen's last row.
+		const short = regionFrames(await render(100, 8));
+		expect(short.length).toBeGreaterThan(0);
+		for (const frame of short) {
+			expect(frame.split("\n").length).toBeLessThanOrEqual(7);
+			expect(frame).toContain("YTD  /  KNOWLEDGE INGESTION");
+			expect(frame).not.toContain("SOURCE");
+		}
+		// Below the width the renderer supports, the region is not attempted at all: a terminal that
+		// narrow gets plain text, with no cursor movement to corrupt and no half-laid-out frame.
+		const unsupported = await render(36, 30);
+		expect(unsupported).toContain("[[live=false]]");
+		expect(unsupported).not.toContain("\u001b");
+	},
+	45_000
+);
+
+ptyTest(
+	"plain output is the renderer's independent escape hatch, and a live terminal does not width-limit it",
+	async () => {
+		const run = live(["progress"], { cols: 40, env: { YTD_UI: "plain" } });
+		try {
+			await run.waitFor("[[detect styled=false color=false");
+			expect(run.text()).toContain("width=40");
+			run.advance();
+			await run.waitFor("[[progress=3]]");
+			const output = run.text();
+			// Independently disableable in a genuine terminal that would otherwise be styled: not one
+			// byte of escape reaches it.
+			expect(output).not.toContain("\u001b");
+			// The same facts, unstyled: a redirected log is not bounded by a terminal's width, and a
+			// log that silently dropped fields would be worse than a long line.
+			const line = lineWith(output, "Fetching");
+			expect(line).toContain("fetched");
+			expect(visibleLength(line)).toBeGreaterThan(40);
+			expect(await run.exited).toBe(0);
+		} finally {
+			await run.dispose();
+		}
+	},
+	30_000
+);

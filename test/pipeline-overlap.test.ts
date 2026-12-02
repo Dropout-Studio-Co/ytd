@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCommand } from "../src/process.ts";
+import { envWithHome, envWithPath, writeFakeExecutable } from "./fake-exec.ts";
 
 /**
  * Fetching and extraction must genuinely overlap.
@@ -75,12 +76,12 @@ function fixture() {
 	const home = join(root, "home");
 	const sentinel = join(root, "sentinel");
 	for (const dir of [bin, home, sentinel]) mkdirSync(dir, { recursive: true });
+	const executables = new Map<string, string>();
 	for (const [name, body] of [
 		["yt-dlp", fakeYtDlp],
 		["fixture-agent", fakeAgent]
 	] as const) {
-		writeFileSync(join(bin, name), body);
-		chmodSync(join(bin, name), 0o755);
+		executables.set(name, writeFakeExecutable(bin, name, body));
 	}
 	const timeline = join(root, "timeline.txt");
 	writeFileSync(timeline, "");
@@ -97,7 +98,7 @@ import { Metrics } from ${src("metrics.ts")};
 import { routingSnapshot } from ${src("agents.ts")};
 import { runIngestPipeline } from ${src("pipeline.ts")};
 const ids = ${JSON.stringify([SOURCE_A, SOURCE_B])};
-const base = { agent: "fixture", model: "fixture-model", custom: { executable: ${JSON.stringify(join(bin, "fixture-agent"))}, args: ["{model}"] } };
+const base = { agent: "fixture", model: "fixture-model", custom: { executable: ${JSON.stringify(executables.get("fixture-agent"))}, args: ["{model}"] } };
 const profile = { ...base, routing: routingSnapshot(base) };
 // The CLI creates this during preflight; a driver that calls the pipeline directly must too.
 mkdirSync2(RUN_DIR, { recursive: true });
@@ -125,14 +126,13 @@ manifest.close();
 `
 	);
 	const env = {
-		...process.env,
-		HOME: home,
-		PATH: `${bin}:${process.env.PATH}`,
+		...envWithPath(bin, envWithHome(home)),
 		YTD_FIXTURE_TIMELINE: timeline,
 		YTD_FIXTURE_SENTINEL: sentinel
 	};
 	return {
 		root,
+		bin,
 		driver,
 		timeline,
 		env,
@@ -172,18 +172,16 @@ test("a global authentication failure stops the run instead of retrying every so
 	try {
 		// An account that is gone fails identically for every source. Retrying it per video would
 		// consume the attempt budget of the whole channel and report each source as blocked.
-		const agent = join(f.root, "bin", "fixture-agent");
-		writeFileSync(
-			agent,
-			`#!/usr/bin/env bun
-import { appendFileSync } from "node:fs";
+		writeFakeExecutable(
+			f.bin,
+			"fixture-agent",
+			`import { appendFileSync } from "node:fs";
 await new Response(Bun.stdin.stream()).text();
 appendFileSync(process.env.YTD_FIXTURE_TIMELINE, Date.now() + " attempt\\n");
 console.error("401 unauthorized: invalid API key");
 process.exit(1);
 `
 		);
-		chmodSync(agent, 0o755);
 		const run = await runCommand([process.execPath, f.driver], {
 			env: { ...f.env, YTD_FIXTURE_MAX_ATTEMPTS: "3" },
 			timeoutMs: 120_000
@@ -206,10 +204,10 @@ test("a retry that is still backing off keeps extraction workers waiting instead
 		// Every agent call fails once, so each source's extraction is retried after a backoff.
 		// The extract stage must wait that backoff out rather than treating the empty queue as a
 		// finished stage, and no source may be lost while it does.
-		const failing = join(f.root, "bin", "fixture-agent");
-		writeFileSync(
-			failing,
-			readFileSync(failing, "utf8").replace(
+		writeFakeExecutable(
+			f.bin,
+			"fixture-agent",
+			fakeAgent.replace(
 				'if (prompt.startsWith("Distill")) {',
 				`if (prompt.startsWith("Distill")) {
   if (!existsSync(process.env.YTD_FIXTURE_SENTINEL + "/failed-once")) {
@@ -219,7 +217,6 @@ test("a retry that is still backing off keeps extraction workers waiting instead
   }`
 			)
 		);
-		chmodSync(failing, 0o755);
 		const run = await runCommand([process.execPath, f.driver], {
 			env: { ...f.env, YTD_FIXTURE_MAX_ATTEMPTS: "3" },
 			timeoutMs: 120_000

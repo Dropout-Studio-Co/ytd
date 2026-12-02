@@ -1,5 +1,12 @@
 import { afterEach, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	writeFileSync
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -10,6 +17,7 @@ import {
 } from "../src/opencode.ts";
 import { OPENCODE_CONFIG_HOME, RUN_DIR } from "../src/config.ts";
 import { runCommand } from "../src/process.ts";
+import { envWithHome, writeFakeExecutable } from "./fake-exec.ts";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -20,14 +28,13 @@ afterEach(() => {
 function fakeOpencode(record = join(mkdtempSync(join(tmpdir(), "ytd-oc-")), "record.json")) {
 	const dir = mkdtempSync(join(tmpdir(), "ytd-open-"));
 	dirs.push(dir);
-	const path = join(dir, "opencode");
-	writeFileSync(
-		path,
-		`#!/usr/bin/env bun
-import { writeFileSync } from "node:fs";
+	const path = writeFakeExecutable(
+		dir,
+		"opencode",
+		`import { writeFileSync } from "node:fs";
 const args = process.argv.slice(2), env = process.env;
 const write = (value) => writeFileSync(${JSON.stringify(record)}, JSON.stringify(value));
-const seen = () => ({ args, pwd: env.PWD, xdg: env.XDG_CONFIG_HOME, config: JSON.parse(env.OPENCODE_CONFIG_CONTENT ?? "{}") });
+const seen = () => ({ args, pwd: process.cwd(), xdg: env.XDG_CONFIG_HOME, config: JSON.parse(env.OPENCODE_CONFIG_CONTENT ?? "{}") });
 if (args[0] === "run" && args.includes("--help"))
   console.log(env.FAKE_HELP ?? "--standalone --format --model --agent");
 else if (args[0] === "api" && args.at(-1) === "/api/config")
@@ -46,7 +53,6 @@ else if (args[0] === "auth" && args[1] === "list") {
 } else process.exit(1);
 `
 	);
-	chmodSync(path, 0o755);
 	return { path, record };
 }
 
@@ -125,7 +131,7 @@ test("inspection rejects an OpenCode 1 install and reports unavailable auth safe
 	} finally {
 		for (const key of ["FAKE_HELP", "FAKE_AUTH_FAIL", "FAKE_AUTH_STATE"]) delete process.env[key];
 	}
-});
+}, 120_000);
 
 test("inspection and guided login use the same isolated configuration as execution", async () => {
 	const fake = fakeOpencode();
@@ -135,7 +141,7 @@ test("inspection and guided login use the same isolated configuration as executi
 		const inspected = JSON.parse(readFileSync(fake.record, "utf8"));
 		expect(inspected.args).toEqual(["auth", "list", "--standalone", "--format", "json"]);
 		expect(inspected.xdg).toBe(OPENCODE_CONFIG_HOME);
-		expect(inspected.pwd).toBe(RUN_DIR);
+		expect(realpathSync(inspected.pwd)).toBe(realpathSync(RUN_DIR));
 		// Same restrictions as execution: deny-all ytd agent and every configured MCP server disabled.
 		expect(inspected.config.default_agent).toBe("ytd");
 		expect(inspected.config.mcp.servers.user).toMatchObject({ disabled: true });
@@ -145,7 +151,7 @@ test("inspection and guided login use the same isolated configuration as executi
 		// ytd starts OpenCode's own login and never reads or stores its credentials.
 		expect(loggedIn.args).toEqual(["auth", "login", "--standalone"]);
 		expect(loggedIn.xdg).toBe(OPENCODE_CONFIG_HOME);
-		expect(loggedIn.pwd).toBe(RUN_DIR);
+		expect(realpathSync(loggedIn.pwd)).toBe(realpathSync(RUN_DIR));
 		expect(loggedIn.config.mcp.servers.user).toMatchObject({ disabled: true });
 		process.env.FAKE_LOGIN_CODE = "130";
 		expect(await opencodeLogin(fake.path)).toBe(130);
@@ -153,7 +159,7 @@ test("inspection and guided login use the same isolated configuration as executi
 		delete process.env.FAKE_AUTH_STATE;
 		delete process.env.FAKE_LOGIN_CODE;
 	}
-});
+}, 120_000);
 
 test("declared plugins stop inspection and login before any private server starts", async () => {
 	const fake = fakeOpencode();
@@ -168,7 +174,7 @@ test("declared plugins stop inspection and login before any private server start
 	} finally {
 		delete process.env.FAKE_PLUGIN;
 	}
-});
+}, 120_000);
 
 test("a fresh install without ~/.ytd can inspect providers and start login", async () => {
 	const fake = fakeOpencode();
@@ -181,7 +187,7 @@ test("a fresh install without ~/.ytd can inspect providers and start login", asy
 console.log(JSON.stringify({ inspected: await inspectOpencode(${JSON.stringify(fake.path)}), login: await opencodeLogin(${JSON.stringify(fake.path)}) }));`
 	);
 	const result = await runCommand([process.execPath, script], {
-		env: { ...process.env, HOME: home, FAKE_AUTH_STATE: "[]" },
+		env: { ...envWithHome(home), FAKE_AUTH_STATE: "[]" },
 		timeoutMs: 30_000
 	});
 	expect(result.stderr).toBe("");
@@ -190,7 +196,7 @@ console.log(JSON.stringify({ inspected: await inspectOpencode(${JSON.stringify(f
 		login: 0
 	});
 	expect(existsSync(join(home, ".ytd", "run"))).toBe(true);
-});
+}, 120_000);
 
 test("models group by provider only for exact, multi-provider catalogs", () => {
 	expect(
