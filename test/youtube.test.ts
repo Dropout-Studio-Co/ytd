@@ -155,7 +155,7 @@ const cacheDir=${JSON.stringify(join(root, "cache"))};
 const controller=new AbortController();
 const pending=fetchTranscript("source","0Rqoe5quCJQ",{cacheDir,signal:controller.signal}).then(result=>({result}),error=>({error:String(error)}));
 if(process.env.YTD_FETCH_MODE === "cancel") {
- const deadline=Date.now()+3000;
+ const deadline=Date.now()+(process.platform === "win32" ? 10000 : 3000);
  while(!existsSync(process.env.YTD_FETCH_READY) && Date.now()<deadline) await Bun.sleep(5);
  controller.abort();
 }

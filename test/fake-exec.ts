@@ -29,7 +29,11 @@ function stripShebang(source: string): string {
 /** Compile the shared launcher once per launcher-source hash, atomically and concurrency-safe. */
 function launcherExecutable(): string {
 	const launcher = join(import.meta.dir, "fake-launcher.ts");
-	const digest = createHash("sha256").update(readFileSync(launcher)).digest("hex").slice(0, 16);
+	const digest = createHash("sha256")
+		.update(`${Bun.version}\0`)
+		.update(readFileSync(launcher))
+		.digest("hex")
+		.slice(0, 16);
 	const cached = join(tmpdir(), `ytd-fake-launcher-${digest}.exe`);
 	if (existsSync(cached)) return cached;
 	const temporary = join(
@@ -83,13 +87,14 @@ export function writeFakeExecutable(
 	}
 	const executable = join(dir, `${name}.exe`);
 	const cached = launcherExecutable();
-	if (!existsSync(executable)) {
-		try {
-			linkSync(cached, executable);
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "EXDEV") copyFileSync(cached, executable);
-			else throw error;
-		}
+	// Always restore from the cached launcher: a previous tamper replaces this path with a text
+	// file, and linking a compiled PE binary missing here would leave it unrunnable.
+	rmSync(executable, { force: true });
+	try {
+		linkSync(cached, executable);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "EXDEV") copyFileSync(cached, executable);
+		else throw error;
 	}
 	writeFileSync(join(dir, `${name}.script.mjs`), body);
 	return executable;

@@ -131,6 +131,17 @@ test("tampering changes one fake's metadata without corrupting a sibling", async
 	expect(result.stdout.trim()).toBe("sibling");
 }, 120_000);
 
+test("writeFakeExecutable restores a tampered fake and runs its new source", async () => {
+	const dir = temp("ytd-fake-restore-");
+	const target = writeFakeExecutable(dir, "target", `console.log("before");`);
+	tamperFakeExecutable(target);
+	const restored = writeFakeExecutable(dir, "target", `console.log("after");`);
+	expect(realpathSync(restored)).toBe(realpathSync(target));
+	const result = await runCommand([restored]);
+	expect(result.code).toBe(0);
+	expect(result.stdout.trim()).toBe("after");
+}, 120_000);
+
 test("envWithPath removes every case variant of PATH and joins with the platform delimiter", () => {
 	const base: NodeJS.ProcessEnv = {
 		PATH: join("base", "one"),
