@@ -22,7 +22,7 @@ of its own and sends nothing to a service of its own.
 - [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) on your `PATH`.
 - Node.js or Deno, which `yt-dlp` uses to read YouTube.
 - One coding-agent CLI installed and already signed in: Claude, Codex, Pi or OpenCode.
-- A Git notes repository at `~/Desktop/mind-palace` that has a `scripts/mind-palace-sync`
+- A Git notes repository at `~/Desktop/projects/mind-palace` that has a `scripts/mind-palace-sync`
   script supporting `--require-unchanged-base`.
 - FFmpeg on your `PATH`, only if you use `--transcribe`.
 
