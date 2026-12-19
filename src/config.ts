@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 /** Rahi's mind palace — the canonical Git repository, published only through its transaction helper. */
-export const PALACE_DIR = join(homedir(), "Desktop", "mind-palace");
+export const PALACE_DIR = join(homedir(), "Desktop", "projects", "mind-palace");
 
 /** All tool state lives here, independent of the cwd the linked CLI is invoked from. */
 const APP_DIR = join(homedir(), ".ytd");

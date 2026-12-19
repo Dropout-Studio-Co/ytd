@@ -121,8 +121,8 @@ if (args.includes("--flat-playlist")) {
 function createFixture() {
 	const fixture = createPalaceFixture();
 	const taskHome = join(fixture.root, "home");
-	const palace = join(taskHome, "Desktop", "mind-palace");
-	mkdirSync(join(taskHome, "Desktop"), { recursive: true });
+	const palace = join(taskHome, "Desktop", "projects", "mind-palace");
+	mkdirSync(join(taskHome, "Desktop", "projects"), { recursive: true });
 	fixtureGit(fixture.root, "clone", fixture.remote, palace);
 	const bin = join(fixture.root, "bin");
 	mkdirSync(bin);
