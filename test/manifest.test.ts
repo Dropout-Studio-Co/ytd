@@ -51,6 +51,28 @@ test("SQLite resumes extraction and glean atomically and keeps model runs separa
 	}
 });
 
+test("display-only model labels never change run identity or block pause resume", () => {
+	const f = fixture();
+	try {
+		const m = new Manifest("library", f.dir);
+		const base = { agent: "opencode", model: "opencode-go/deepseek-v4.1-flash" };
+		const old = m.beginRun({ profile: { ...base, routing: { verified: false } }, source: "one" });
+		expect(
+			m.beginRun({
+				profile: {
+					...base,
+					modelLabel: "DeepSeek V4.1 Flash 1214",
+					routing: { verified: false }
+				},
+				source: "one"
+			})
+		).toEqual({ id: old.id, replaced: false });
+		m.close();
+	} finally {
+		f.cleanup();
+	}
+});
+
 test("routing-only changes stop paused runs; explicit source/model changes create replacements", () => {
 	const f = fixture();
 	try {

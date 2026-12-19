@@ -15,11 +15,13 @@ import {
 	CODEX_DISABLED_FEATURES,
 	commandFor,
 	discoverModels,
+	displayModel,
 	OPENCODE_V2,
 	parseOpencodeModels,
 	parseAgentOutput,
 	preflight,
 	routingSnapshot,
+	validateProfile,
 	type AgentProfile
 } from "../src/agents.ts";
 import { OPENCODE_CONFIG_HOME, RUN_DIR } from "../src/config.ts";
@@ -39,6 +41,30 @@ const commandResult = (stdout: string, code = 0, stderr = ""): CommandResult => 
 	overflow: false
 });
 const profile = (agent: string): AgentProfile => ({ agent, model: "test-model" });
+
+test("display model names include catalog versions without duplicating identical IDs", () => {
+	expect(
+		displayModel({
+			model: "opencode-go/deepseek-v4.1-flash",
+			modelLabel: "DeepSeek V4.1 Flash 1214"
+		})
+	).toBe("DeepSeek V4.1 Flash 1214 (opencode-go/deepseek-v4.1-flash)");
+	expect(
+		displayModel({
+			model: "cloudflare-ai-gateway/deepseek-ai/deepseek-v4.1-flash-1017",
+			modelLabel: "DeepSeek V4.1 Flash 1017"
+		})
+	).toBe("DeepSeek V4.1 Flash 1017 (cloudflare-ai-gateway/deepseek-ai/deepseek-v4.1-flash-1017)");
+	expect(displayModel({ model: "opencode/deepseek-v4-pro", modelLabel: "DeepSeek V4 Pro" })).toBe(
+		"DeepSeek V4 Pro (opencode/deepseek-v4-pro)"
+	);
+	expect(displayModel({ model: "claude-opus-4-6" })).toBe("claude-opus-4-6");
+	expect(displayModel({ model: "provider/same", modelLabel: "provider/same" })).toBe(
+		"provider/same"
+	);
+	expect(validateProfile({ agent: "opencode", model: "m", modelLabel: "bad\nlabel" })).toBe(false);
+	expect(validateProfile({ agent: "opencode", model: "m", modelLabel: "  " })).toBe(false);
+});
 const protocols: Record<string, unknown[]> = {
 	claude: [
 		{
@@ -346,7 +372,8 @@ describe("OpenCode 2", () => {
 		{ type: "text", timestamp: 2, sessionID: "s", part: { type: "text", text: "v2 answer" } },
 		{ type: "step_finish", timestamp: 3, sessionID: "s", part: { reason: "stop" } }
 	];
-	// Mirrors OpenCode 2.1.4: config sources, a private authenticated server and run JSON events.
+	// Mirrors OpenCode 2: config sources, a private authenticated server, run JSON events and
+	// Console integration MCP servers that only a deny-all policy removes.
 	const fake = (record: string) => `import { writeFileSync } from "node:fs";
 const args=process.argv.slice(2), env=process.env;
 const config=JSON.parse(env.OPENCODE_CONFIG_CONTENT||"{}"), inline=env.YTD_TEST_IGNORE_INLINE?{}:config;
@@ -355,7 +382,7 @@ if(args[0]==="run"&&args.includes("--help")) console.log("--standalone --session
 else if(args[0]==="models") writeFileSync(${JSON.stringify(record)}+".shared-models","used");
 else if(args[0]==="api"&&env.YTD_TEST_API_FAIL) process.exit(2);
 else if(args[0]==="api"&&args.at(-1)==="/api/config") console.log(JSON.stringify([{type:"document",path:"/cfg/opencode.json",info:{mcp:{servers:{plain:{type:"local",command:["x"]}}},...(env.YTD_TEST_DECLARED_PLUGIN?{plugins:["pkg"]}:{})}},...(env.YTD_TEST_IGNORE_INLINE?[]:[{type:"document",info:config}])]));
-else if(args[0]==="api"&&args.at(-1)==="/api/model") console.log(JSON.stringify({location:{},data:models}));
+else if(args[0]==="api"&&args.at(-1)==="/api/model") console.log(JSON.stringify({location:{},data:env.YTD_TEST_API_MODELS_EMPTY?[]:models}));
 else if(args[0]==="serve"){
  writeFileSync(${JSON.stringify(record)}+".serve-pid",String(process.pid));
  if(env.YTD_TEST_SERVE_EXIT) process.exit(3);
@@ -364,8 +391,10 @@ else if(args[0]==="serve"){
   if(req.headers.get("authorization")!=="Basic "+btoa("opencode:"+env.OPENCODE_SERVER_PASSWORD)) return Response.json({},{status:401});
   const agents=[{id:"build",permissions:[{action:"*",resource:"*",effect:"allow"}]}];
   if(inline.agents?.ytd&&!env.YTD_TEST_NO_AGENT) agents.push({id:"ytd",permissions:[{action:"*",resource:"*",effect:"allow"},...(inline.permissions??[]),...inline.agents.ytd.permissions,...(env.YTD_TEST_ALLOW_AFTER?[{action:"shell",resource:"*",effect:"allow"}]:[])]});
+  const deniedMcp=name=>(inline.policies??[]).some(p=>p?.action==="mcp.use"&&p?.effect==="deny"&&(p?.resource==="*"||p?.resource===name));
+  const mcp=["plain",...(env.YTD_TEST_CONSOLE_MCP?["opencode_console"]:[])].filter(name=>env.YTD_TEST_MCP_IGNORES||!deniedMcp(name)).map(name=>({name,status:{status:!env.YTD_TEST_MCP_IGNORES&&inline.mcp?.servers?.[name]?.disabled?"disabled":"connected"}}));
   const data={"/api/agent":agents,
-   "/api/mcp":["plain"].map(name=>({name,status:{status:inline.mcp?.servers?.[name]?.disabled&&!env.YTD_TEST_MCP_IGNORES?"disabled":"connected"}})),
+   "/api/mcp":mcp,
    // Locations load asynchronously: late plugins arrive after the agent list is ready.
    "/api/plugin":env.YTD_TEST_PLUGIN_LATE&&new URL(req.url).pathname==="/api/plugin"&&++pluginReads<3?[]:[{id:"builtin",source:{type:"builtin"}},...(env.YTD_TEST_PLUGIN||env.YTD_TEST_PLUGIN_LATE?[{source:{type:"local",path:"/p.ts"}}]:[])],
    "/api/model":models}[new URL(req.url).pathname];
@@ -407,6 +436,10 @@ else{let input="";process.stdin.on("data",d=>input+=d);process.stdin.on("end",()
 		await withFake(async (record) => {
 			const selected = await preflight({ agent: "opencode", model, effort: "high" });
 			expect(selected.routing).toMatchObject({ protocol: "opencode-v2", mcpServers: ["plain"] });
+			expect(selected.modelLabel).toBe("DeepSeek V4.1 Flash Free");
+			expect(displayModel(selected)).toBe(
+				"DeepSeek V4.1 Flash Free (opencode/deepseek-v4.1-flash-free)"
+			);
 			expect(existsSync(`${record}.serve-pid`)).toBe(true);
 			expectServerStopped(record);
 			const command = commandFor(selected);
@@ -434,11 +467,42 @@ else{let input="";process.stdin.on("data",d=>input+=d);process.stdin.on("end",()
 				command: ["false"],
 				disabled: true
 			});
+			expect(seen.config.policies).toContainEqual({
+				action: "mcp.use",
+				resource: "*",
+				effect: "deny"
+			});
 			expect(seen.config.agents.ytd.permissions).toEqual([
 				{ action: "*", resource: "*", effect: "deny" }
 			]);
 			const variantInModel = await preflight({ agent: "opencode", model: `${model}#max` });
 			expect(commandFor(variantInModel).argv.at(-1)).toBe(`${model}#max`);
+		});
+	}, 120_000);
+
+	test("denies Console integration MCP servers that no config source lists", async () => {
+		await withFake(async (record) => {
+			process.env.YTD_TEST_CONSOLE_MCP = "1";
+			try {
+				const selected = await preflight({ agent: "opencode", model });
+				expect(selected.routing).toMatchObject({ protocol: "opencode-v2", mcpServers: ["plain"] });
+				expectServerStopped(record);
+				const config = JSON.parse(commandFor(selected).env!.OPENCODE_CONFIG_CONTENT!);
+				expect(config.policies).toContainEqual({
+					action: "mcp.use",
+					resource: "*",
+					effect: "deny"
+				});
+				// Still fail closed if the runtime leaves any MCP server connected.
+				process.env.YTD_TEST_MCP_IGNORES = "1";
+				await expect(preflight({ agent: "opencode", model })).rejects.toThrow(
+					"MCP server is disabled"
+				);
+				expectServerStopped(record);
+			} finally {
+				delete process.env.YTD_TEST_CONSOLE_MCP;
+				delete process.env.YTD_TEST_MCP_IGNORES;
+			}
 		});
 	}, 120_000);
 
@@ -536,7 +600,7 @@ else{let input="";process.stdin.on("data",d=>input+=d);process.stdin.on("end",()
 		).toBe(false);
 	});
 
-	test("discovery reads text models, context windows, variants and cost hints", async () => {
+	test("discovery reads versioned names, context windows, variants and cost hints", async () => {
 		const parsed = parseOpencodeModels(JSON.stringify({ data: models }));
 		expect(parsed).toEqual([
 			{
@@ -552,8 +616,45 @@ else{let input="";process.stdin.on("data",d=>input+=d);process.stdin.on("end",()
 				hint: "listed; access depends on your account · beta"
 			}
 		]);
+		expect(
+			parseOpencodeModels(
+				JSON.stringify({
+					data: [
+						{
+							providerID: "opencode-go",
+							id: "deepseek-v4.1-flash",
+							name: "DeepSeek V4.1 Flash 1214",
+							enabled: true,
+							capabilities: { input: ["text"], output: ["text"] }
+						},
+						{
+							providerID: "cloudflare-ai-gateway",
+							id: "deepseek-ai/deepseek-v4.1-flash-1017",
+							name: "DeepSeek V4.1 Flash 1017",
+							enabled: true,
+							capabilities: { input: ["text"], output: ["text"] }
+						},
+						{
+							providerID: "opencode",
+							id: "deepseek-v4-pro",
+							name: "DeepSeek V4 Pro",
+							enabled: true,
+							capabilities: { input: ["text"], output: ["text"] }
+						}
+					]
+				})
+			).map((suggestion) => [suggestion.id, suggestion.label])
+		).toEqual([
+			["opencode-go/deepseek-v4.1-flash", "DeepSeek V4.1 Flash 1214"],
+			["cloudflare-ai-gateway/deepseek-ai/deepseek-v4.1-flash-1017", "DeepSeek V4.1 Flash 1017"],
+			["opencode/deepseek-v4-pro", "DeepSeek V4 Pro"]
+		]);
 		await withFake(async (record) => {
 			expect(await discoverModels("opencode")).toEqual(parsed);
+			process.env.YTD_TEST_API_MODELS_EMPTY = "1";
+			expect(await discoverModels("opencode")).toEqual(parsed);
+			expectServerStopped(record);
+			delete process.env.YTD_TEST_API_MODELS_EMPTY;
 			// Discovery starts its private server only under the execution restrictions.
 			process.env.YTD_TEST_DECLARED_PLUGIN = "1";
 			expect(await discoverModels("opencode")).toEqual([]);

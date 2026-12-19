@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Manifest } from "../src/manifest.ts";
+import { Presenter } from "../src/ui.ts";
 import {
 	Cancelled,
 	displayChoices,
@@ -833,7 +834,144 @@ test("a user with Zen connected can add Go without leaving ytd; existing auth is
 		"Model",
 		"Effort"
 	]);
-	expect(loadSettings(path).selected).toEqual({ agent: "opencode", model: "opencode-go/go-only" });
+	expect(loadSettings(path).selected).toEqual({
+		agent: "opencode",
+		model: "opencode-go/go-only",
+		modelLabel: "Go Only"
+	});
+});
+
+test("selected models keep full catalog names with snapshot suffixes and show them beside the ID", async () => {
+	const models = [
+		{ id: "opencode-go/deepseek-v4.1-flash", label: "DeepSeek V4.1 Flash 1214" },
+		{
+			id: "cloudflare-ai-gateway/deepseek-ai/deepseek-v4.1-flash-1017",
+			label: "DeepSeek V4.1 Flash 1017"
+		},
+		{ id: "opencode/deepseek-v4-pro", label: "DeepSeek V4 Pro" }
+	];
+	for (const model of models) {
+		const path = configPath();
+		const out: string[] = [];
+		const present = new Presenter(
+			{ styled: false, live: false, color: false, unicode: false, width: 100 },
+			{ out: (line) => void out.push(line), err: () => {} }
+		);
+		await resolveCli(["settings"], {
+			path,
+			interactive: true,
+			present,
+			installed: (name) => name === "opencode",
+			onboarding: onboarding(connectedConsole),
+			models: async () => [model],
+			ui: {
+				select: async (message) =>
+					message === "Agent" ? "opencode" : message === "Model" ? model.id : "__default__",
+				text: async () => {
+					throw new Error("unused");
+				}
+			}
+		});
+		expect(loadSettings(path).selected).toEqual({
+			agent: "opencode",
+			model: model.id,
+			modelLabel: model.label
+		});
+		expect(out.join("\n")).toContain(`Saved opencode / ${model.label} (${model.id})`);
+	}
+
+	const path = configPath();
+	const selected = {
+		agent: "opencode",
+		model: "opencode-go/deepseek-v4.1-flash",
+		modelLabel: "DeepSeek V4.1 Flash 1214"
+	};
+	saveSettings({ version: 1, selected, recent: [selected], adapters: {} }, path);
+	expect(profileFromArgs(parseArgs(["--model", selected.model]), loadSettings(path))).toMatchObject(
+		selected
+	);
+	let message = "";
+	const result = await resolveCli(["https://youtu.be/abcdefghijk"], {
+		path,
+		interactive: true,
+		ui: {
+			select: async (prompt, choices) => {
+				message = prompt;
+				expect(choices.map((choice) => choice.label)).toEqual(["Run", "Change agent/model"]);
+				return "run";
+			},
+			text: async () => {
+				throw new Error("unused");
+			}
+		}
+	});
+	expect(message).toBe("opencode / DeepSeek V4.1 Flash 1214 (opencode-go/deepseek-v4.1-flash)");
+	expect(result?.profile).toMatchObject(selected);
+
+	// A saved alias without a stored label resolves its catalog name before the prompt.
+	const legacyPath = configPath();
+	saveSettings(
+		{
+			version: 1,
+			selected: { agent: "opencode", model: "opencode-go/deepseek-v4.1-flash" },
+			recent: [],
+			adapters: {}
+		},
+		legacyPath
+	);
+	let legacyMessage = "";
+	const legacy = await resolveCli(["https://youtu.be/abcdefghijk"], {
+		path: legacyPath,
+		interactive: true,
+		models: async () => [
+			{ id: "opencode-go/deepseek-v4.1-flash", label: "DeepSeek V4.1 Flash 1214" }
+		],
+		ui: {
+			select: async (prompt) => {
+				legacyMessage = prompt;
+				return "run";
+			},
+			text: async () => {
+				throw new Error("unused");
+			}
+		}
+	});
+	expect(legacyMessage).toBe(
+		"opencode / DeepSeek V4.1 Flash 1214 (opencode-go/deepseek-v4.1-flash)"
+	);
+	expect(legacy?.profile.modelLabel).toBe("DeepSeek V4.1 Flash 1214");
+	expect(loadSettings(legacyPath).selected).toEqual(selected);
+});
+
+test("model picker avoids repeating an identical label and ID", async () => {
+	const path = configPath();
+	const model = { id: "provider/exact", label: "provider/exact" };
+	let choice: { value: string; label: string; hint?: string } | undefined;
+	await resolveCli(["settings"], {
+		path,
+		interactive: true,
+		installed: (name) => name === "pi",
+		models: async () => [model],
+		ui: {
+			select: async (message, choices) => {
+				if (message === "Agent") return "pi";
+				if (message === "Model") {
+					choice = choices.find((candidate) => candidate.value === model.id);
+					return model.id;
+				}
+				return "__default__";
+			},
+			text: async () => {
+				throw new Error("unused");
+			}
+		}
+	});
+	expect(choice).toEqual({
+		value: model.id,
+		label: model.label,
+		hint: "suggestion; availability depends on your account"
+	});
+	expect(loadSettings(path).selected).toEqual({ agent: "pi", model: model.id });
 });
 
 test("refreshing the OpenCode catalog also re-reads providers", async () => {

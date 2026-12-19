@@ -14,6 +14,7 @@ import { dirname, join } from "node:path";
 import {
 	BUILT_INS,
 	discoverModels,
+	displayModel,
 	validateProfile,
 	type AgentProfile,
 	type CustomAdapter,
@@ -272,10 +273,14 @@ export function profileFromArgs(args: CliArgs, settings: Settings): AgentProfile
 	const changed = agent !== previous?.agent;
 	const model = args.model ?? (!changed ? previous?.model : undefined);
 	if (!model) throw new Error("Select a model with --model or ytd settings");
+	const modelLabel =
+		(!changed && previous?.model === model ? previous.modelLabel : undefined) ??
+		settings.recent.find((p) => p.agent === agent && p.model === model)?.modelLabel;
 	const custom = settings.adapters[agent];
 	const profile: AgentProfile = {
 		agent,
 		model,
+		...(modelLabel ? { modelLabel } : {}),
 		...(!changed && previous?.model === model
 			? {
 					...(previous.contextTokens ? { contextTokens: previous.contextTokens } : {}),
@@ -503,12 +508,30 @@ async function chooseProfile(
 	let providers = agent === "opencode" ? await prepareOpencode(ui, onboarding, present) : undefined;
 	let suggestions = await models(agent);
 	const recent = config.recent.filter((p) => p.agent === agent);
-	const merged = () =>
-		new Map<string, ModelSuggestion>(
-			[...recent.map((p) => ({ id: p.model, contextTokens: p.contextTokens })), ...suggestions].map(
-				(m) => [m.id, m]
-			)
-		);
+	const merged = () => {
+		const map = new Map<string, ModelSuggestion>();
+		const put = (suggestion: ModelSuggestion) => {
+			const existing = map.get(suggestion.id);
+			if (!existing) {
+				map.set(suggestion.id, suggestion);
+				return;
+			}
+			map.set(suggestion.id, {
+				...existing,
+				...suggestion,
+				// Keep a previously catalogued name when the current listing omits it.
+				...(!suggestion.label && existing.label ? { label: existing.label } : {})
+			});
+		};
+		for (const p of recent)
+			put({
+				id: p.model,
+				...(p.modelLabel ? { label: p.modelLabel } : {}),
+				...(p.contextTokens !== undefined ? { contextTokens: p.contextTokens } : {})
+			});
+		for (const suggestion of suggestions) put(suggestion);
+		return map;
+	};
 	let model: string;
 	let offered: ModelSuggestion[];
 	for (;;) {
@@ -553,8 +576,7 @@ async function chooseProfile(
 			"Model",
 			options
 				.map((option) => {
-					const label =
-						option.label ?? suggestions.find((s) => s.id === option.id)?.label ?? option.id;
+					const label = option.label ?? option.id;
 					return {
 						value: option.id,
 						label,
@@ -640,9 +662,14 @@ async function chooseProfile(
 		: offered.find((m) => m.id === model)?.contextTokens;
 	const timeoutMs = previous?.timeoutMs;
 	const custom = config.adapters[agent];
+	const chosen =
+		offered.find((m) => m.id === model) ??
+		(model.includes("#") ? offered.find((m) => m.id === model.split("#")[0]) : undefined);
+	const modelLabel = chosen?.label ? oneLine(chosen.label, 200) : undefined;
 	return {
 		agent,
 		model,
+		...(modelLabel && modelLabel !== model ? { modelLabel } : {}),
 		...(effort ? { effort } : {}),
 		...(contextTokens ? { contextTokens } : {}),
 		...(timeoutMs ? { timeoutMs } : {}),
@@ -748,8 +775,23 @@ export async function resolveCli(
 				"No saved agent/model. Supply --agent and --model; no fallback was selected."
 			);
 		if (interactive && !explicit && profile) {
+			let remembered = profile;
+			if (!remembered.modelLabel) {
+				try {
+					const base = remembered.model.split("#")[0];
+					const suggestion = (await models(remembered.agent, remembered.model)).find(
+						(m) => m.id === remembered.model || m.id === base
+					);
+					const label = suggestion?.label ? oneLine(suggestion.label, 200) : undefined;
+					if (label && label !== remembered.model)
+						remembered = { ...remembered, modelLabel: label };
+				} catch {
+					/* display metadata is optional; the exact model ID still identifies the run */
+				}
+			}
+			profile = remembered;
 			const action = await ui.select(
-				`${profile.agent} / ${profile.model}${profile.effort ? ` / ${profile.effort}` : ""}`,
+				`${remembered.agent} / ${displayModel(remembered)}${remembered.effort ? ` / ${remembered.effort}` : ""}`,
 				[
 					{ value: "run", label: "Run" },
 					{ value: "change", label: "Change agent/model" }
@@ -780,7 +822,7 @@ export async function resolveCli(
 		saveSettings(config, options.path);
 	}
 	if (args.command === "settings") {
-		present.stage("ok", `Saved ${profile.agent} / ${profile.model}`);
+		present.stage("ok", `Saved ${profile.agent} / ${displayModel(profile)}`);
 		return null;
 	}
 	return {

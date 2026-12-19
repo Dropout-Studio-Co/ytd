@@ -145,6 +145,11 @@ test("inspection and guided login use the same isolated configuration as executi
 		// Same restrictions as execution: deny-all ytd agent and every configured MCP server disabled.
 		expect(inspected.config.default_agent).toBe("ytd");
 		expect(inspected.config.mcp.servers.user).toMatchObject({ disabled: true });
+		expect(inspected.config.policies).toContainEqual({
+			action: "mcp.use",
+			resource: "*",
+			effect: "deny"
+		});
 
 		expect(await opencodeLogin(fake.path)).toBe(0);
 		const loggedIn = JSON.parse(readFileSync(fake.record, "utf8"));

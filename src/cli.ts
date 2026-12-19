@@ -53,7 +53,7 @@ import {
 	PalaceBaseChangedError,
 	type PublicationReceipt
 } from "./palace.ts";
-import { preflight, type AgentProfile } from "./agents.ts";
+import { displayModel, preflight, type AgentProfile } from "./agents.ts";
 import { resolveCli, type RunSettings } from "./settings.ts";
 
 interface PublicationPlan {
@@ -567,7 +567,7 @@ export async function ingest(
 	const selected = await preflight(profile);
 	present.status({ model: identityLabel(selected) }, true);
 	present.line(
-		`Agent: ${selected.agent}; requested model: ${selected.model}${selected.effort ? `; effort: ${selected.effort}` : ""}. Effective provider settings: unverified.`
+		`Agent: ${selected.agent}; requested model: ${displayModel(selected)}${selected.effort ? `; effort: ${selected.effort}` : ""}. Effective provider settings: unverified.`
 	);
 	/**
 	 * Take the shared YouTube request slot and reserve the next pacing instant.
@@ -1107,7 +1107,7 @@ function contextLabel(profile: AgentProfile): string {
 function selectedConfiguration(profile: AgentProfile): [string, string][] {
 	const rows: [string, string][] = [
 		["agent", profile.agent],
-		["model", profile.model]
+		["model", displayModel(profile)]
 	];
 	if (profile.effort) rows.push(["effort", profile.effort]);
 	rows.push(["context", contextLabel(profile)]);
@@ -1115,8 +1115,8 @@ function selectedConfiguration(profile: AgentProfile): [string, string][] {
 }
 
 /** The same identity on one line, which is how the live region states it. */
-function identityLabel(profile: AgentProfile): string {
-	return [profile.agent, profile.model, profile.effort, contextLabel(profile)]
+export function identityLabel(profile: AgentProfile): string {
+	return [profile.agent, displayModel(profile), profile.effort, contextLabel(profile)]
 		.filter((part): part is string => Boolean(part))
 		.join(" \u00b7 ");
 }

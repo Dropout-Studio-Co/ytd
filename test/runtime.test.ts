@@ -1,5 +1,11 @@
 import { expect, test } from "bun:test";
-import { main, runSession, type IngestRuntime, type SessionOptions } from "../src/cli.ts";
+import {
+	identityLabel,
+	main,
+	runSession,
+	type IngestRuntime,
+	type SessionOptions
+} from "../src/cli.ts";
 import { formatClock, formatDuration, formatTotalRuntime, Metrics } from "../src/metrics.ts";
 import { FatalIngestError } from "../src/pipeline.ts";
 import { Cancelled } from "../src/settings.ts";
@@ -318,6 +324,30 @@ test("the configuration summary is the log's record, and a region is the termina
 	]);
 	const terminal = await session(true);
 	expect(terminal.filter((line) => line.includes("Selected:"))).toEqual([]);
+});
+
+test("post-selection summary and run header show the full model name beside its ID", async () => {
+	const labeled: AgentProfile = {
+		...profile,
+		modelLabel: "DeepSeek V4.1 Flash 1214"
+	};
+	const log = capture();
+	await preservingExitCode(async () => {
+		await runSession(
+			{ ...selection, profile: labeled },
+			{
+				present: log.present,
+				now: fakeClock().read,
+				ingest: fakeIngest(async () => {})
+			}
+		);
+	});
+	expect(log.out).toContain(
+		"Selected: agent fixture \u00b7 model DeepSeek V4.1 Flash 1214 (fixture-model) \u00b7 context 8k default"
+	);
+	expect(identityLabel(labeled)).toBe(
+		"fixture \u00b7 DeepSeek V4.1 Flash 1214 (fixture-model) \u00b7 8k default"
+	);
 });
 
 test("duration formatting survives a run longer than a day without wrapping", () => {

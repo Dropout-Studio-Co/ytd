@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { spawn } from "node:child_process";
 import { OPENCODE_CONFIG_HOME, RUN_DIR } from "./config.ts";
 import { runCommand, type CommandResult } from "./process.ts";
+import { oneLine } from "./text.ts";
 
 export const BUILT_INS = ["claude", "codex", "pi", "opencode"] as const;
 export interface CustomAdapter {
@@ -24,6 +25,8 @@ export interface RoutingSnapshot {
 export interface AgentProfile {
 	agent: string;
 	model: string;
+	/** Catalog display name for the model, when the agent exposes one distinct from the ID. */
+	modelLabel?: string;
 	effort?: string;
 	contextTokens?: number;
 	timeoutMs?: number;
@@ -61,6 +64,11 @@ export function validateProfile(value: unknown): value is AgentProfile {
 		return false;
 	if (p.effort !== undefined && (typeof p.effort !== "string" || !p.effort.trim())) return false;
 	if (
+		p.modelLabel !== undefined &&
+		(typeof p.modelLabel !== "string" || !p.modelLabel.trim() || /\p{Cc}/u.test(p.modelLabel))
+	)
+		return false;
+	if (
 		[p.agent, p.model, p.effort ?? ""].some(
 			(field) => /\p{Cc}/u.test(field) || field.startsWith("-")
 		)
@@ -87,6 +95,12 @@ export function validateProfile(value: unknown): value is AgentProfile {
 		if (BUILT_INS.includes(p.agent as (typeof BUILT_INS)[number])) return false;
 	}
 	return true;
+}
+
+/** The complete model name for display: catalog name plus exact ID when they differ. */
+export function displayModel(profile: Pick<AgentProfile, "model" | "modelLabel">): string {
+	const label = profile.modelLabel?.trim();
+	return label && label !== profile.model ? `${label} (${profile.model})` : profile.model;
 }
 
 const hash = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
@@ -407,6 +421,7 @@ function parseInlineConfig(): Record<string, unknown> {
 }
 
 const DENY_ALL = [{ action: "*", resource: "*", effect: "deny" }];
+const DENY_ALL_MCP = { action: "mcp.use", resource: "*", effect: "deny" };
 /**
  * v2 resolves its location from PWD, so pin it to the neutral run directory. Onboarding uses the
  * same isolated environment, so discovery, authentication and execution see one configuration.
@@ -414,14 +429,20 @@ const DENY_ALL = [{ action: "*", resource: "*", effect: "deny" }];
 export function opencodeV2Env(mcpServers: string[] = []): NodeJS.ProcessEnv {
 	mkdirSync(OPENCODE_CONFIG_HOME, { recursive: true });
 	mkdirSync(RUN_DIR, { recursive: true });
+	const inline = parseInlineConfig();
+	const policies = Array.isArray(inline.policies) ? inline.policies : [];
 	return {
 		...process.env,
 		PWD: RUN_DIR,
 		XDG_CONFIG_HOME: OPENCODE_CONFIG_HOME,
 		OPENCODE_CONFIG_CONTENT: JSON.stringify({
-			...parseInlineConfig(),
+			...inline,
 			permissions: DENY_ALL,
 			websearch: false,
+			// Console/integration config layers load asynchronously and may add MCP servers
+			// (e.g. opencode_console) that no config file lists. A deny-all policy removes every MCP
+			// server however it was configured; the per-server entries remain for runtimes without policies.
+			policies: [...policies, DENY_ALL_MCP],
 			// A complete inert entry: partial server entries make OpenCode drop the whole inline config.
 			mcp: {
 				servers: Object.fromEntries(
@@ -500,7 +521,7 @@ async function verifyOpencodeV2(
 	mcpServers: string[],
 	model: string,
 	effort?: string
-): Promise<void> {
+): Promise<string | undefined> {
 	const probe = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
 	const port = probe.port;
 	probe.stop(true);
@@ -549,10 +570,12 @@ async function verifyOpencodeV2(
 					};
 					const serialized = JSON.stringify([next.mcp, next.plugins]);
 					// Built-in plugins always load, so an empty list means plugins are still loading.
+					// The deny-all MCP policy removes servers from this list entirely, so an empty
+					// list is settled; otherwise wait until every configured server is listed.
 					if (
 						serialized === state &&
 						next.plugins.length > 0 &&
-						next.mcp.length >= mcpServers.length
+						(next.mcp.length === 0 || next.mcp.length >= mcpServers.length)
 					) {
 						snapshot = next;
 						break;
@@ -589,6 +612,9 @@ async function verifyOpencodeV2(
 			throw new Error(
 				`OpenCode model ${model} has no variant ${effort}${variants.length ? `; choose ${variants.join(", ")}` : ""}`
 			);
+		return typeof listed.name === "string" && listed.name.trim()
+			? oneLine(listed.name, 200)
+			: undefined;
 	} finally {
 		const kill = (signal: NodeJS.Signals) => {
 			try {
@@ -627,6 +653,7 @@ export async function preflight(profile: AgentProfile): Promise<AgentProfile> {
 			"Agent routing configuration changed. Select the profile again to create a replacement run."
 		);
 	mkdirSync(RUN_DIR, { recursive: true });
+	let modelLabel = profile.modelLabel;
 	if (!profile.custom) {
 		const help = await runCommand(
 			[
@@ -704,12 +731,13 @@ export async function preflight(profile: AgentProfile): Promise<AgentProfile> {
 				throw new Error(
 					"OpenCode MCP configuration changed; select the profile again before continuing"
 				);
-			await verifyOpencodeV2(
-				routing.executable,
-				routing.mcpServers,
-				model,
-				profile.effort ?? variant
-			);
+			modelLabel =
+				(await verifyOpencodeV2(
+					routing.executable,
+					routing.mcpServers,
+					model,
+					profile.effort ?? variant
+				)) ?? modelLabel;
 		} else if (profile.agent === "opencode") {
 			// Config inspection performs no model request; never log the resolved config.
 			const config = await runCommand([routing.executable, "--pure", "debug", "config"], {
@@ -739,7 +767,7 @@ export async function preflight(profile: AgentProfile): Promise<AgentProfile> {
 				throw new Error("OpenCode could not verify denied tools and disabled MCP servers");
 		}
 	}
-	return { ...profile, routing };
+	return { ...profile, ...(modelLabel ? { modelLabel } : {}), routing };
 }
 
 function failure(
@@ -1010,7 +1038,7 @@ export function parseOpencodeModels(stdout: string): ModelSuggestion[] {
 				m.cost.every((c: any) => c?.input === 0 && c?.output === 0);
 			return {
 				id: `${m.providerID}/${m.id}`,
-				...(typeof m.name === "string" && m.name.trim() ? { label: m.name.trim() } : {}),
+				...(typeof m.name === "string" && m.name.trim() ? { label: oneLine(m.name, 200) } : {}),
 				...(Number.isSafeInteger(m.limit?.context) && m.limit.context >= 4096
 					? { contextTokens: m.limit.context }
 					: {}),
@@ -1024,7 +1052,101 @@ export function parseOpencodeModels(stdout: string): ModelSuggestion[] {
 			};
 		});
 }
-export async function discoverModels(agent: string): Promise<ModelSuggestion[]> {
+/**
+ * OpenCode can answer /api/model before providers finish loading, so a one-shot API command can
+ * return an empty list. Fall back to polling a private server until the catalog settles.
+ */
+async function discoverOpencodeV2Models(
+	executable: string,
+	target?: string
+): Promise<ModelSuggestion[]> {
+	const wanted = target?.split("#")[0];
+	const matchesTarget = (models: ModelSuggestion[]) =>
+		!wanted || models.some((model) => model.id === wanted || model.id === target);
+	const env = await opencodeV2IsolatedEnv(executable);
+	const listed = await runCommand([executable, "api", "--standalone", "GET", "/api/model"], {
+		cwd: RUN_DIR,
+		env,
+		timeoutMs: 30000
+	});
+	if (listed.code === 0) {
+		const parsed = parseOpencodeModels(listed.stdout);
+		if (parsed.length && matchesTarget(parsed)) return parsed;
+	}
+	const probe = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
+	const port = probe.port;
+	probe.stop(true);
+	const password = crypto.randomUUID();
+	const child = spawn(executable, ["serve", "--hostname", "127.0.0.1", "--port", String(port)], {
+		cwd: RUN_DIR,
+		env: { ...env, OPENCODE_SERVER_PASSWORD: password },
+		stdio: "ignore",
+		detached: process.platform !== "win32"
+	});
+	let exited = false;
+	const exit = new Promise<void>((resolve) =>
+		child.once("exit", () => {
+			exited = true;
+			resolve();
+		})
+	);
+	child.on("error", () => {});
+	try {
+		let last = "";
+		let stable = 0;
+		let found: ModelSuggestion[] = [];
+		const deadline =
+			Date.now() + (wanted ? Math.min(OPENCODE_V2.verifyMs, 8_000) : OPENCODE_V2.verifyMs);
+		while (Date.now() < deadline && !exited) {
+			try {
+				const response = await fetch(
+					`http://127.0.0.1:${port}/api/model?location%5Bdirectory%5D=${encodeURIComponent(RUN_DIR)}`,
+					{
+						headers: { authorization: `Basic ${btoa(`opencode:${password}`)}` },
+						signal: AbortSignal.timeout(5000)
+					}
+				);
+				const body: any = await response.json();
+				if (response.ok && Array.isArray(body?.data) && body.data.length) {
+					const parsed = parseOpencodeModels(JSON.stringify({ data: body.data }));
+					const serialized = JSON.stringify(body.data);
+					if (serialized === last) stable++;
+					else {
+						last = serialized;
+						stable = 0;
+					}
+					if (parsed.length) found = parsed;
+					if (wanted && matchesTarget(parsed)) {
+						const match = parsed.find((model) => model.id === wanted || model.id === target);
+						if (match?.label) break;
+					}
+					// Providers load asynchronously; wait through three identical reads.
+					if ((!wanted || matchesTarget(parsed)) && stable >= 2 && found.length) break;
+				}
+			} catch {
+				/* server still starting */
+			}
+			await sleep(400);
+		}
+		return found;
+	} finally {
+		const kill = (signal: NodeJS.Signals) => {
+			try {
+				if (process.platform !== "win32" && child.pid) process.kill(-child.pid, signal);
+				else child.kill(signal);
+			} catch {
+				/* already exited */
+			}
+		};
+		if (!exited) {
+			kill("SIGTERM");
+			await Promise.race([exit, sleep(2000)]);
+			if (!exited) kill("SIGKILL");
+		}
+	}
+}
+
+export async function discoverModels(agent: string, target?: string): Promise<ModelSuggestion[]> {
 	try {
 		if (agent === "claude") return ["opus", "sonnet", "haiku"].map((id) => ({ id }));
 		if (agent === "codex") {
@@ -1034,10 +1156,19 @@ export async function discoverModels(agent: string): Promise<ModelSuggestion[]> 
 			const models = Array.isArray(parsed) ? parsed : parsed.models;
 			return models
 				.filter((m: any) => typeof m.slug === "string")
-				.map((m: any) => ({
-					id: m.slug,
-					...(Number.isSafeInteger(m.context_window) ? { contextTokens: m.context_window } : {})
-				}));
+				.map((m: any) => {
+					const label =
+						typeof m.display_name === "string" && m.display_name.trim()
+							? oneLine(m.display_name, 200)
+							: typeof m.name === "string" && m.name.trim()
+								? oneLine(m.name, 200)
+								: undefined;
+					return {
+						id: m.slug,
+						...(label && label !== m.slug ? { label } : {}),
+						...(Number.isSafeInteger(m.context_window) ? { contextTokens: m.context_window } : {})
+					};
+				});
 		}
 		if (agent === "pi") {
 			const r = await runCommand(
@@ -1060,14 +1191,8 @@ export async function discoverModels(agent: string): Promise<ModelSuggestion[]> 
 				timeoutMs: 15000
 			});
 			// OpenCode 2: metadata from a private server, never the shared service or a model request.
-			if (/--standalone\b/.test(help.stdout)) {
-				const v2 = await runCommand(["opencode", "api", "--standalone", "GET", "/api/model"], {
-					cwd: RUN_DIR,
-					env: await opencodeV2IsolatedEnv(),
-					timeoutMs: 30000
-				});
-				return v2.code === 0 ? parseOpencodeModels(v2.stdout) : [];
-			}
+			if (/--standalone\b/.test(help.stdout))
+				return await discoverOpencodeV2Models("opencode", target);
 			const r = await runCommand(["opencode", "models"], { timeoutMs: 15000 });
 			return r.code === 0
 				? r.stdout

@@ -384,10 +384,20 @@ export class Manifest {
 				// The saved selection's routing is compared as stored; only routing keys count.
 				const route = (value: Record<string, unknown>) =>
 					canonical((selectedProfile(value) as Record<string, unknown>).routing);
+				// A display name is presentation metadata, never part of the run's identity.
+				const routableProfile = (value: Record<string, unknown>) => {
+					const selected = selectedProfile(value);
+					if (!selected || typeof selected !== "object" || Array.isArray(selected)) return selected;
+					return Object.fromEntries(
+						Object.entries(selected as Record<string, unknown>).filter(
+							([key]) => key !== "modelLabel"
+						)
+					);
+				};
 				const sameProfile =
 					old &&
-					canonical(selectedProfile(previous)) ===
-						canonical(selectedProfile(profile as Record<string, unknown>));
+					canonical(routableProfile(previous)) ===
+						canonical(routableProfile(profile as Record<string, unknown>));
 				if (old && (sameProfile || (sameSelection && options.replaceRouting))) {
 					if (!sameProfile) {
 						const selected = selectedProfile(profile as Record<string, unknown>);
