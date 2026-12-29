@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
 	existsSync,
 	mkdirSync,
@@ -11,6 +12,20 @@ import { join } from "node:path";
 import { CACHE_DIR, DEFAULTS, jsRuntimeArgs } from "./config.ts";
 import { metadataItem, type VideoItem } from "./enumerate.ts";
 import { runCommand } from "./process.ts";
+
+/** Default yt-dlp subtitle selector; keeps the legacy cache path `videos/<id>.txt`. */
+export const DEFAULT_SUB_LANGS = "en.*";
+const SUB_LANGS_PATTERN = /^[A-Za-z0-9._,*+-]+$/;
+
+/** Validate yt-dlp --sub-langs syntax and block option injection via leading '-'. */
+export function validateSubLangs(lang: string): string {
+	if (!lang || lang.startsWith("-") || !SUB_LANGS_PATTERN.test(lang)) {
+		throw new Error(
+			"Invalid --lang value; use safe yt-dlp language codes (letters, digits, . _ , * + -; cannot start with -)."
+		);
+	}
+	return lang;
+}
 
 function record(raw: string): Record<string, unknown> | null {
 	try {
@@ -47,8 +62,13 @@ export function infoSections(raw: string): string {
 	return out.join("\n\n");
 }
 
-export function transcriptPath(id: string, root = CACHE_DIR): string {
+export function transcriptPath(id: string, root = CACHE_DIR, lang?: string): string {
 	if (!/^[A-Za-z0-9_-]{11}$/.test(id)) throw new Error("Invalid video identity.");
+	if (lang !== undefined && lang !== DEFAULT_SUB_LANGS) {
+		const valid = validateSubLangs(lang);
+		const hash = createHash("sha256").update(valid).digest("hex").slice(0, 8);
+		return join(root, "videos", `${id}.${hash}.txt`);
+	}
 	return join(root, "videos", `${id}.txt`);
 }
 
@@ -83,13 +103,15 @@ const PERMANENTLY_UNAVAILABLE =
 export async function fetchTranscript(
 	slug: string,
 	id: string,
-	options: { aliases?: string[]; signal?: AbortSignal; cacheDir?: string } = {}
+	options: { aliases?: string[]; signal?: AbortSignal; cacheDir?: string; lang?: string } = {}
 ): Promise<FetchResult> {
 	const root = options.cacheDir ?? CACHE_DIR;
-	const path = transcriptPath(id, root);
+	const lang = options.lang !== undefined ? validateSubLangs(options.lang) : DEFAULT_SUB_LANGS;
+	const isDefaultLang = lang === DEFAULT_SUB_LANGS;
+	const path = transcriptPath(id, root, lang);
 	mkdirSync(join(root, "videos"), { recursive: true });
 	const metaPath = `${path}.meta.json`;
-	if (!existsSync(path)) {
+	if (!existsSync(path) && isDefaultLang) {
 		for (const alias of [slug, ...(options.aliases ?? [])]) {
 			if (!/^[\p{L}\p{N}_.-]+$/u.test(alias) || alias === "." || alias === "..") continue;
 			const old = join(root, alias, `${id}.txt`);
@@ -116,7 +138,7 @@ export async function fetchTranscript(
 				"--write-subs",
 				"--write-auto-subs",
 				"--sub-langs",
-				"en.*",
+				lang,
 				"--sub-format",
 				"json3",
 				"--write-info-json",

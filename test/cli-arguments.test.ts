@@ -251,3 +251,90 @@ test("output flag accepts -o and --output, rejects duplicates, and validates com
 		else process.env.YTD_OUTPUT_DIR = prevEnv;
 	}
 });
+
+test("limit, no-shorts, lang, and dry-run parse, validate, and stay omitted when unset", async () => {
+	expect(
+		parseArgs([source, "--limit", "5", "--no-shorts", "--lang", "en-US,bn", "--dry-run"])
+	).toEqual({
+		command: "run",
+		url: source,
+		limit: 5,
+		noShorts: true,
+		lang: "en-US,bn",
+		dryRun: true
+	});
+	expect(parseArgs([source, "--limit=100000", "--lang=en.*"])).toEqual({
+		command: "run",
+		url: source,
+		limit: 100000,
+		lang: "en.*"
+	});
+
+	for (const argv of [
+		[source, "--limit", "0"],
+		[source, "--limit", "-1"],
+		[source, "--limit", "100001"],
+		[source, "--limit", "1.5"],
+		[source, "--limit", "abc"],
+		[source, "--limit", "1", "--limit", "2"],
+		[source, "--limit"],
+		[source, "--no-shorts=1"],
+		[source, "--no-shorts", "--no-shorts"],
+		[source, "--dry-run=true"],
+		[source, "--dry-run", "--dry-run"],
+		[source, "--lang"],
+		[source, "--lang="],
+		[source, "--lang", "-en"],
+		[source, "--lang=-en"],
+		[source, "--lang", "--exec=id"],
+		[source, "--lang", "en es"],
+		[source, "--lang", "en;id"],
+		[source, "--lang", "en", "--lang", "bn"],
+		["settings", "--limit", "5"],
+		["settings", "--no-shorts"],
+		["settings", "--lang", "en"],
+		["settings", "--dry-run"],
+		["agents", "add", "--limit", "5"],
+		["agents", "add", "--no-shorts"],
+		["agents", "add", "--lang", "en"],
+		["agents", "add", "--dry-run"]
+	]) {
+		expect(() => parseArgs(argv), argv.join(" ")).toThrow();
+	}
+
+	const path = configPath();
+	// --dry-run works without any saved or explicit agent/model and never opens the picker.
+	const dry = await resolveCli(
+		[source, "--dry-run", "--limit", "3", "--no-shorts", "--lang", "es"],
+		{
+			path,
+			interactive: false,
+			ui: {
+				select: async () => {
+					throw new Error("picker must not open");
+				},
+				text: async () => {
+					throw new Error("picker must not open");
+				}
+			}
+		}
+	);
+	expect(dry?.profile).toBeUndefined();
+	expect(dry?.run).toEqual({
+		replaceRouting: false,
+		concurrency: {},
+		perf: false,
+		verbose: false,
+		limit: 3,
+		noShorts: true,
+		lang: "es",
+		dryRun: true
+	});
+
+	// With an explicit agent/model, --dry-run keeps and validates the profile.
+	const dryWithAgent = await resolveCli(
+		[source, "--dry-run", "--agent", "claude", "--model", "opus"],
+		{ path, interactive: false }
+	);
+	expect(dryWithAgent?.profile).toEqual({ agent: "claude", model: "opus" });
+});

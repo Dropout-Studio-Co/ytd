@@ -22,6 +22,7 @@ import {
 	type ModelSuggestion
 } from "./agents.ts";
 import { PALACE_DIR, type ConcurrencySettings } from "./config.ts";
+import { validateSubLangs } from "./fetch.ts";
 import { resolveOutputPath, resolveOutputTarget, type OutputTarget } from "./output.ts";
 import type { TranscriptionRequest } from "./transcribe.ts";
 import {
@@ -168,6 +169,10 @@ export interface CliArgs {
 	transcribe?: boolean;
 	whisperCommand?: string;
 	whisperModel?: string;
+	limit?: number;
+	noShorts?: boolean;
+	lang?: string;
+	dryRun?: boolean;
 }
 
 /** Operational controls for one run. Defaults come from CONCURRENCY and stay conservative. */
@@ -182,6 +187,14 @@ export interface RunSettings {
 	transcription?: TranscriptionRequest;
 	/** Explicitly configured output destination (flag, env, or saved setting). */
 	output?: OutputTarget;
+	/** Cap discovery to at most this many distinct videos across tabs. */
+	limit?: number;
+	/** Exclude the shorts tab when enumerating channels. */
+	noShorts?: boolean;
+	/** Subtitle language selector passed to yt-dlp --sub-langs. */
+	lang?: string;
+	/** Read-only preview without creating directories, fetching, calling agents, or mutating state. */
+	dryRun?: boolean;
 }
 export function parseArgs(argv: string[]): CliArgs {
 	const out: CliArgs = { command: "run" };
@@ -208,12 +221,17 @@ export function parseArgs(argv: string[]): CliArgs {
 		}
 		if (arg.startsWith("--")) {
 			const [flag, inline] = arg.split(/=(.*)/s);
-			const booleans: Record<string, "perf" | "verbose" | "transcribe" | "show" | "resetOutput"> = {
+			const booleans: Record<
+				string,
+				"perf" | "verbose" | "transcribe" | "show" | "resetOutput" | "noShorts" | "dryRun"
+			> = {
 				"--perf": "perf",
 				"--verbose": "verbose",
 				"--transcribe": "transcribe",
 				"--show": "show",
-				"--reset-output": "resetOutput"
+				"--reset-output": "resetOutput",
+				"--no-shorts": "noShorts",
+				"--dry-run": "dryRun"
 			};
 			const boolKey = booleans[flag];
 			if (boolKey) {
@@ -231,22 +249,25 @@ export function parseArgs(argv: string[]): CliArgs {
 				| "extractConcurrency"
 				| "fetchPacingMs"
 				| "maxAttempts"
+				| "limit"
 			> = {
 				"--context-tokens": "contextTokens",
 				"--timeout-ms": "timeoutMs",
 				"--fetch-concurrency": "fetchConcurrency",
 				"--extract-concurrency": "extractConcurrency",
 				"--fetch-pacing-ms": "fetchPacingMs",
-				"--max-attempts": "maxAttempts"
+				"--max-attempts": "maxAttempts",
+				"--limit": "limit"
 			};
 			const textual: Record<
 				string,
-				"agent" | "model" | "effort" | "output" | "whisperCommand" | "whisperModel"
+				"agent" | "model" | "effort" | "output" | "lang" | "whisperCommand" | "whisperModel"
 			> = {
 				"--agent": "agent",
 				"--model": "model",
 				"--effort": "effort",
 				"--output": "output",
+				"--lang": "lang",
 				"--whisper-command": "whisperCommand",
 				"--whisper-model": "whisperModel"
 			};
@@ -256,7 +277,8 @@ export function parseArgs(argv: string[]): CliArgs {
 				fetchConcurrency: [1, 64],
 				extractConcurrency: [1, 32],
 				fetchPacingMs: [0, 600_000],
-				maxAttempts: [1, 10]
+				maxAttempts: [1, 10],
+				limit: [1, 100_000]
 			};
 			const numericKey = numeric[flag];
 			const textualKey = textual[flag];
@@ -272,7 +294,7 @@ export function parseArgs(argv: string[]): CliArgs {
 				out[numericKey] = n;
 			} else if (textualKey) {
 				if (duplicate(textualKey)) throw new Error(`${flag} was supplied more than once`);
-				out[textualKey] = value;
+				out[textualKey] = textualKey === "lang" ? validateSubLangs(value) : value;
 			}
 		} else if (out.command === "help") {
 			// `--help` is a terminal instruction: a source written before or after it must not turn
@@ -296,6 +318,18 @@ export function parseArgs(argv: string[]): CliArgs {
 		}
 		if (out.show && (out.output !== undefined || out.resetOutput)) {
 			throw new Error("Cannot combine --show with --output or --reset-output");
+		}
+		if (out.limit !== undefined && out.command !== "run") {
+			throw new Error("--limit is only valid for run");
+		}
+		if (out.noShorts && out.command !== "run") {
+			throw new Error("--no-shorts is only valid for run");
+		}
+		if (out.lang !== undefined && out.command !== "run") {
+			throw new Error("--lang is only valid for run");
+		}
+		if (out.dryRun && out.command !== "run") {
+			throw new Error("--dry-run is only valid for run");
 		}
 	}
 	return out;
@@ -718,7 +752,7 @@ async function chooseProfile(
 }
 
 export const USAGE =
-	"Usage: ytd [youtube-url] [--agent NAME --model ID] [--effort LEVEL] [--output PATH | -o PATH]\n       ytd settings [--show | --output PATH | -o PATH | --reset-output] | ytd agents add\nAdvanced: --context-tokens N --timeout-ms N --fetch-concurrency N --extract-concurrency N\n          --fetch-pacing-ms N --max-attempts N --perf --verbose\nOptional local transcription (off by default): --transcribe --whisper-command PATH --whisper-model PATH\nOutput destination precedence: --output/-o > YTD_OUTPUT_DIR > saved outputDir > default Mind Palace.\nNon-interactive runs require a URL and a saved or explicit agent/model.";
+	"Usage: ytd [youtube-url] [--agent NAME --model ID] [--effort LEVEL] [--output PATH | -o PATH]\n       [--limit N] [--no-shorts] [--lang CODES] [--dry-run]\n       ytd settings [--show | --output PATH | -o PATH | --reset-output] | ytd agents add\nAdvanced: --context-tokens N --timeout-ms N --fetch-concurrency N --extract-concurrency N\n          --fetch-pacing-ms N --max-attempts N --perf --verbose\nOptional local transcription (off by default): --transcribe --whisper-command PATH --whisper-model PATH\nOutput destination precedence: --output/-o > YTD_OUTPUT_DIR > saved outputDir > default Mind Palace.\nNon-interactive runs require a URL and a saved or explicit agent/model (except --dry-run).";
 
 export async function resolveCli(
 	argv = process.argv.slice(2),
@@ -733,7 +767,7 @@ export async function resolveCli(
 	} = {}
 ): Promise<{
 	url: string;
-	profile: AgentProfile;
+	profile: AgentProfile | undefined;
 	replaceRouting: boolean;
 	run: RunSettings;
 } | null> {
@@ -850,11 +884,11 @@ export async function resolveCli(
 		} catch (e) {
 			if (!interactive || explicit) throw e;
 		}
-		if (!profile && !interactive)
+		if (!profile && !args.dryRun && !interactive)
 			throw new Error(
 				"No saved agent/model. Supply --agent and --model; no fallback was selected."
 			);
-		if (interactive && !explicit && profile) {
+		if (interactive && !explicit && profile && !args.dryRun) {
 			let remembered = profile;
 			if (!remembered.modelLabel) {
 				try {
@@ -880,12 +914,13 @@ export async function resolveCli(
 			);
 			if (action === "change") profile = undefined;
 		}
-		if (!profile) {
+		if (!profile && !args.dryRun) {
 			profile = await chooseProfile(config, ui, models, installed, onboarding, present);
 			replaceRouting = true;
 		}
 	}
-	if (!validateProfile(profile)) throw new Error("Invalid agent/model selection");
+	if ((profile && !validateProfile(profile)) || (!profile && !args.dryRun))
+		throw new Error("Invalid agent/model selection");
 	if (args.command === "settings") {
 		const outputChoice = await ui.select(
 			"Output destination",
@@ -914,18 +949,19 @@ export async function resolveCli(
 			? undefined
 			: (args.url ?? (interactive ? await ui.text("YouTube URL") : undefined));
 	if (args.command !== "settings" && !url) throw new Error(USAGE);
-	if (args.command === "settings" || (interactive && !explicit)) {
-		config.selected = profile;
+	if (args.command === "settings" || (interactive && !explicit && profile && !args.dryRun)) {
+		config.selected = profile!;
 		config.recent = [
-			profile,
+			profile!,
 			...config.recent.filter(
-				(p) => p.agent !== profile.agent || p.model !== profile.model || p.effort !== profile.effort
+				(p) =>
+					p.agent !== profile!.agent || p.model !== profile!.model || p.effort !== profile!.effort
 			)
 		].slice(0, 12);
 		saveSettings(config, options.path);
 	}
 	if (args.command === "settings") {
-		present.stage("ok", `Saved ${profile.agent} / ${displayModel(profile)}`);
+		present.stage("ok", `Saved ${profile!.agent} / ${displayModel(profile!)}`);
 		const target = resolveOutputTarget({ saved: config.outputDir });
 		present.line(`Output: ${target.dir} (${target.mode})`);
 		return null;
@@ -959,6 +995,10 @@ export async function resolveCli(
 						...(args.whisperModel !== undefined ? { model: args.whisperModel } : {})
 					}
 				: undefined,
+			...(args.limit !== undefined ? { limit: args.limit } : {}),
+			...(args.noShorts ? { noShorts: true } : {}),
+			...(args.lang !== undefined ? { lang: args.lang } : {}),
+			...(args.dryRun ? { dryRun: true } : {}),
 			...(output ? { output } : {})
 		}
 	};

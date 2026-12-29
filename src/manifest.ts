@@ -143,6 +143,39 @@ export class Manifest {
 	readonly jobs: JobScheduler;
 	runId = "";
 
+	static distilledIds(dataDir = join(DATA_DIR, "library")): Set<string> {
+		const ids = new Set<string>();
+		const dbPath = join(dataDir, "manifest.sqlite");
+		if (!existsSync(dbPath)) return ids;
+		let db: Database | undefined;
+		try {
+			db = new Database(dbPath, { readonly: true });
+			const hasVideos = db
+				.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='videos'")
+				.get();
+			if (hasVideos) {
+				for (const row of db
+					.query("SELECT id FROM videos WHERE status IN ('distilled', 'done')")
+					.all() as { id: string }[]) {
+					ids.add(row.id);
+				}
+			}
+			const hasRunVideos = db
+				.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='run_videos'")
+				.get();
+			if (hasRunVideos) {
+				for (const row of db
+					.query("SELECT DISTINCT id FROM run_videos WHERE status IN ('distilled', 'done')")
+					.all() as { id: string }[]) {
+					ids.add(row.id);
+				}
+			}
+		} finally {
+			db?.close();
+		}
+		return ids;
+	}
+
 	static async open(
 		channelSlug: string,
 		dataDir = DATA_DIR,

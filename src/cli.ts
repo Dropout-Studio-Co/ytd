@@ -14,12 +14,13 @@ import {
 	canonicalSource,
 	collectAliases,
 	discoverStream,
+	parseVideoId,
 	sourceAliases,
 	storageIdentity,
 	type DiscoveryResult,
 	type VideoItem
 } from "./enumerate.ts";
-import { transcriptPath } from "./fetch.ts";
+import { DEFAULT_SUB_LANGS, transcriptPath } from "./fetch.ts";
 import { Signaler } from "./concurrency.ts";
 import { DiscoveryLog } from "./discovery.ts";
 import {
@@ -55,6 +56,7 @@ import { localTranscript, resolveEngine, transcribeVideo } from "./transcribe.ts
 import {
 	loadDirectorySnapshot,
 	publishDirectoryBatch,
+	readLocalSourceIds,
 	recoverDirectoryPublication,
 	resolveOutputTarget,
 	validateOutputWritable,
@@ -215,6 +217,7 @@ export async function registerStreaming(options: {
 	/** Ids a live peer holds, collected for the final report. */
 	held: Set<string>;
 	recheckNoCaptions: boolean;
+	lang?: string;
 }): Promise<number> {
 	const { manifest, discovery, claim, open, staged, signal, held } = options;
 	const settled = new Set<string>();
@@ -260,7 +263,7 @@ export async function registerStreaming(options: {
 			// session already fetched never queues it for fetching again.
 			const stage = workFor(row, {
 				recheckNoCaptions: options.recheckNoCaptions,
-				hasTranscript: existsSync(transcriptPath(row.id))
+				hasTranscript: existsSync(transcriptPath(row.id, undefined, options.lang))
 			});
 			if (stage) work[stage].push(row.id);
 		}
@@ -579,7 +582,7 @@ export interface IngestRuntime {
 
 export async function ingest(
 	url: string,
-	profile: AgentProfile,
+	profile: AgentProfile | undefined,
 	signal: AbortSignal,
 	run: RunSettings,
 	runtime: IngestRuntime = {}
@@ -588,12 +591,92 @@ export async function ingest(
 	if (!Bun.which("yt-dlp", { PATH: process.env.PATH }))
 		throw new Error("yt-dlp not found. Install separately with: uv tool install yt-dlp");
 	const output = run.output ?? resolveOutputTarget({ env: process.env.YTD_OUTPUT_DIR });
-	validateOutputWritable(output);
+	validateOutputWritable(output, { dryRun: run.dryRun });
 	const settings: ConcurrencySettings = { ...CONCURRENCY, ...run.concurrency };
+	const tabs = run.noShorts ? DEFAULTS.tabs.filter((t) => t !== "shorts") : DEFAULTS.tabs;
+	const requestedLang = run.lang;
+	const lang = requestedLang ?? DEFAULT_SUB_LANGS;
+	const nonDefaultLang = lang !== DEFAULT_SUB_LANGS;
+	const limit = run.limit;
+	const isLimited = limit !== undefined;
 	// The session's clock, not a second one: a stage total, the live region's elapsed time and the
 	// end-to-end runtime must never be able to disagree about how long the run took.
 	const metrics = runtime.metrics ?? new Metrics();
 	const present = runtime.present ?? sessionPresenter(metrics);
+	const limiter = new GlobalLimiter();
+	const beginRequest = async (requestSignal: AbortSignal | undefined): Promise<() => void> => {
+		const release = await limiter.acquire("youtube", settings.fetch, {
+			signal: requestSignal
+		});
+		try {
+			await limiter.pace("youtube", settings.fetchPacingMs, { signal: requestSignal });
+		} catch (error) {
+			release();
+			throw error;
+		}
+		return release;
+	};
+	if (run.dryRun) {
+		const discoveredIds = new Set<string>();
+		let result: DiscoveryResult;
+		try {
+			result = await discoverStream(
+				source,
+				tabs,
+				signal,
+				(batch) => {
+					for (const item of batch) discoveredIds.add(item.id);
+				},
+				{
+					batchSize: CONCURRENCY.discoveryBatch,
+					beginRequest,
+					...(limit !== undefined ? { limit } : {})
+				}
+			);
+		} finally {
+			limiter.close();
+		}
+		for (const failure of result.listingFailures) present.warn(`Listing warning: ${failure}`);
+		if (!discoveredIds.size) {
+			throw new Error(
+				result.listingFailures.length
+					? "Listings failed; no videos were confirmed."
+					: "Listings succeeded but contain no videos."
+			);
+		}
+		const distilled = Manifest.distilledIds(join(DATA_DIR, "library"));
+		const localIds = await readLocalSourceIds(output.dir);
+		for (const id of localIds) distilled.add(id);
+		let alreadyDistilled = 0;
+		for (const id of discoveredIds) {
+			if (distilled.has(id)) alreadyDistilled++;
+		}
+		const tabLabel =
+			new URL(source).pathname === "/playlist"
+				? "playlist"
+				: parseVideoId(source)
+					? "single"
+					: tabs.join(", ");
+		const rows: [string, string][] = [
+			["source", source],
+			["output", `${output.dir} (${output.mode}, ${output.source})`],
+			["agent", profile ? identityLabel(profile) : "(not configured)"],
+			["tabs", tabLabel],
+			["lang", lang]
+		];
+		if (limit !== undefined) rows.push(["limit", String(limit)]);
+		rows.push(
+			["discovered", `${discoveredIds.size}${result.partial ? " (partial)" : ""}`],
+			["already distilled", String(alreadyDistilled)],
+			["new to process", String(discoveredIds.size - alreadyDistilled)]
+		);
+		present.entries("Dry run", rows);
+		return;
+	}
+	if (!profile) {
+		limiter.close();
+		throw new Error("No saved agent/model. Supply --agent and --model; no fallback was selected.");
+	}
 	const board = stageBoard();
 	// The identity is stated from the selection, before preflight verifies anything: a preflight
 	// that fails must still leave what was selected on the run's own record and, on a terminal,
@@ -610,7 +693,6 @@ export async function ingest(
 		present.line(
 			"YouTube concurrency 1: listing and fetching share the one request slot, so fetching starts when the listing releases it."
 		);
-	const limiter = new GlobalLimiter();
 	// Local transcription stays off unless asked for, and refuses before any download when the
 	// operator has not provided an engine and model.
 	const transcription = run.transcription?.enabled ? resolveEngine(run.transcription) : undefined;
@@ -625,40 +707,6 @@ export async function ingest(
 	present.line(
 		`Agent: ${selected.agent}; requested model: ${displayModel(selected)}${selected.effort ? `; effort: ${selected.effort}` : ""}. Effective provider settings: unverified.`
 	);
-	/**
-	 * Take the shared YouTube request slot and reserve the next pacing instant.
-	 *
-	 * Every path that talks to YouTube goes through this — listing, a single video's metadata, a
-	 * transcript fetch, a cache restore and the audio download for local transcription — so no
-	 * route, recovery or fallback can quietly bypass the limits the whole machine shares.
-	 *
-	 * Listing takes a slot in the same pool as fetching rather than one of its own. A listing is a
-	 * YouTube conversation like any other, and a pool of its own would let a session list at full
-	 * width while every other request on the machine was being throttled — doubling the real
-	 * ceiling — or, at a width of one, serialize whole channel listings between sessions so that
-	 * two sessions importing two unrelated channels could never make progress together.
-	 *
-	 * The three settings mean different things and are never interchangeable: `fetch` is the
-	 * number of concurrent YouTube *requests* (one slot is held for as long as one yt-dlp process
-	 * runs, listing or fetching); the listing itself is one request at a time; `fetchPacingMs`
-	 * spaces request *starts* across every session. So `fetch: 1` means exactly one YouTube
-	 * conversation at a time — a tab of the listing and a video fetch can never overlap — while
-	 * `fetch: 2` and above leave at least one slot for fetching during a listing. Slots are
-	 * granted in arrival order, so a waiting fetch is served before the listing starts its next
-	 * tab rather than starving behind it.
-	 */
-	const beginRequest = async (requestSignal: AbortSignal | undefined): Promise<() => void> => {
-		const release = await limiter.acquire("youtube", settings.fetch, {
-			signal: requestSignal
-		});
-		try {
-			await limiter.pace("youtube", settings.fetchPacingMs, { signal: requestSignal });
-		} catch (error) {
-			release();
-			throw error;
-		}
-		return release;
-	};
 	// Narration, not a log line: with a region drawing this is the activity row, and a listing that
 	// reported every batch as its own line would be the append-only stream this replaces.
 	present.narrate("Enumerating sources");
@@ -708,13 +756,15 @@ export async function ingest(
 		// Its creators contribute aliases exactly like live ones. A creator that is only in the
 		// recovered batch would otherwise never be named, and its legacy manifest entries and
 		// transcript caches — both filed under the creator's identity — could not be found.
-		for (const batch of discovery.previous()) {
-			collectAliases(aliases, aliasSeen, batch);
-			stage(batch);
+		if (!isLimited) {
+			for (const batch of discovery.previous()) {
+				collectAliases(aliases, aliasSeen, batch);
+				stage(batch);
+			}
 		}
 		const result = await discoverStream(
 			source,
-			DEFAULTS.tabs,
+			tabs,
 			producerAbort.signal,
 			(batch, progress) => {
 				collectAliases(aliases, aliasSeen, batch);
@@ -730,7 +780,11 @@ export async function ingest(
 					);
 				}
 			},
-			{ batchSize: CONCURRENCY.discoveryBatch, beginRequest }
+			{
+				batchSize: CONCURRENCY.discoveryBatch,
+				beginRequest,
+				...(limit !== undefined ? { limit } : {})
+			}
 		);
 		listingFailures = result.listingFailures;
 		listingPartial = result.partial;
@@ -767,6 +821,10 @@ export async function ingest(
 	const settleInventory = (): void => {
 		if (inventorySettled) return;
 		inventorySettled = true;
+		if (isLimited && listingResolved && !listingPartial) {
+			discovery.abandon();
+			return;
+		}
 		if (!listingResolved || listingPartial) {
 			const state = discovery.abandon();
 			if (existsSync(state.partialPath))
@@ -916,7 +974,8 @@ export async function ingest(
 						// caller's run, and a run cancellation still stops it.
 						signal: registrationSignal,
 						held,
-						recheckNoCaptions: !!transcription?.ok
+						recheckNoCaptions: Boolean(transcription?.ok || nonDefaultLang),
+						lang: requestedLang
 					}).finally(() => {
 						registering = false;
 					});
@@ -943,7 +1002,8 @@ export async function ingest(
 					metrics,
 					limiter,
 					concurrency: settings,
-					recheckNoCaptions: !!transcription?.ok,
+					recheckNoCaptions: Boolean(transcription?.ok || nonDefaultLang),
+					lang: requestedLang,
 					transcribe: transcription?.ok
 						? async (id, signal) => {
 								// A cached local transcription is reused; otherwise the inference is bounded by the
@@ -1198,7 +1258,7 @@ export function identityLabel(profile: AgentProfile): string {
  * and exit code are preserved unchanged.
  */
 export async function runSession(
-	selection: { url: string; profile: AgentProfile; run: RunSettings },
+	selection: { url: string; profile?: AgentProfile; run: RunSettings },
 	options: SessionOptions = {}
 ): Promise<void> {
 	const metrics = new Metrics(options.now);
@@ -1211,7 +1271,13 @@ export async function runSession(
 		// The summary is the log's record of the selection. A terminal drawing the region is already
 		// showing that identity, live and refreshed by preflight, so printing it there as well would
 		// be the same facts twice on one screen — the region is the summary it has instead.
-		if (!present.live) present.entries("Selected", selectedConfiguration(selection.profile));
+		if (!present.live)
+			present.entries(
+				"Selected",
+				selection.profile
+					? selectedConfiguration(selection.profile)
+					: [["agent", "(not configured)"]]
+			);
 		await (options.ingest ?? ingest)(
 			selection.url,
 			selection.profile,

@@ -212,3 +212,66 @@ console.log(JSON.stringify({...outcome,cached,text:existsSync(path)?readFileSync
 		}
 	}, 120_000);
 }
+
+test("transcriptPath isolates non-default languages, rejects unsafe codes, and passes --sub-langs to yt-dlp", async () => {
+	const root = mkdtempSync(join(tmpdir(), "ytd-lang-test-"));
+	try {
+		const id = "0Rqoe5quCJQ";
+		const defaultPath = transcriptPath(id, root);
+		expect(transcriptPath(id, root, "en.*")).toBe(defaultPath);
+		const esPath = transcriptPath(id, root, "es,en");
+		expect(esPath).not.toBe(defaultPath);
+		expect(esPath).toMatch(/videos\/0Rqoe5quCJQ\.[0-9a-f]{8}\.txt$/);
+		expect(transcriptPath(id, root, "bn")).not.toBe(esPath);
+
+		for (const bad of ["", "-en", "--exec=id", "en es", "en;rm", "../en"]) {
+			expect(() => transcriptPath(id, root, bad), bad).toThrow();
+		}
+
+		// Legacy default-language cache must not be migrated into a non-default language slot.
+		mkdirSync(join(root, "creator"));
+		writeFileSync(join(root, "creator", `${id}.txt`), "legacy english");
+
+		const bin = join(root, "bin");
+		mkdirSync(bin);
+		writeFakeExecutable(
+			bin,
+			"yt-dlp",
+			`import {writeFileSync} from "node:fs";
+const args=process.argv.slice(2);
+writeFileSync(process.env.YTD_LANG_ARGS,JSON.stringify(args));
+const template=args[args.indexOf("-o")+1];
+const lang=args[args.indexOf("--sub-langs")+1];
+writeFileSync(template.replace("%(ext)s",lang+".json3"),JSON.stringify({events:[{segs:[{utf8:"Hola mundo"}]}]}));
+writeFileSync(template.replace("%(ext)s","info.json"),JSON.stringify({id:"0Rqoe5quCJQ",title:"Spanish video",channel:"Creator",channel_url:"https://youtube.com/@creator"}));
+`
+		);
+		const driver = join(root, "driver.ts");
+		writeFileSync(
+			driver,
+			`import {readFileSync} from "node:fs";
+import {fetchTranscript, transcriptPath} from ${JSON.stringify(join(import.meta.dir, "../src/fetch.ts"))};
+const cacheDir=${JSON.stringify(root)};
+const res=await fetchTranscript("source","0Rqoe5quCJQ",{cacheDir,aliases:["creator"],lang:"es"});
+const path=transcriptPath("0Rqoe5quCJQ",cacheDir,"es");
+console.log(JSON.stringify({res,text:readFileSync(path,"utf8"),args:JSON.parse(readFileSync(process.env.YTD_LANG_ARGS,"utf8"))}));`
+		);
+		const child = await runCommand([process.execPath, driver], {
+			env: { ...envWithPath(bin), YTD_LANG_ARGS: join(root, "args.json") },
+			timeoutMs: process.platform === "win32" ? 30_000 : 10_000
+		});
+		expect(child.code).toBe(0);
+		const out = JSON.parse(child.stdout) as {
+			res: { ok: boolean };
+			text: string;
+			args: string[];
+		};
+		expect(out.res.ok).toBe(true);
+		expect(out.text).toBe("Hola mundo");
+		expect(out.args[out.args.indexOf("--sub-langs") + 1]).toBe("es");
+
+		await expect(fetchTranscript("source", id, { cacheDir: root, lang: "-bad" })).rejects.toThrow();
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+}, 60_000);

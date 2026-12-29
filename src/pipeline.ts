@@ -4,6 +4,7 @@ import { CONCURRENCY, type ConcurrencySettings } from "./config.ts";
 import { AdaptiveLimiter, Signaler } from "./concurrency.ts";
 import { mapBatch, type DistillOptions } from "./distill.ts";
 import {
+	DEFAULT_SUB_LANGS,
 	atomicCache,
 	fetchTranscript,
 	transcriptPath,
@@ -169,6 +170,8 @@ export interface IngestPipelineOptions {
 	 * revisiting: its spoken content may now be recoverable where it was not before.
 	 */
 	recheckNoCaptions?: boolean;
+	/** Subtitle language selector passed to yt-dlp --sub-langs; non-default values isolate caches. */
+	lang?: string;
 	/**
 	 * Swap the transcript fetch. Production leaves this unset and gets the real yt-dlp path; the
 	 * integrated scale tests inject a local stand-in so thousands of sources can be driven through
@@ -256,6 +259,13 @@ export async function runIngestPipeline(
 	// Only the two external calls are swappable; every lease, quota and checkpoint decision below
 	// stays in this one production path.
 	const fetchSource = options.fetch ?? fetchTranscript;
+	const nonDefaultLang = Boolean(options.lang && options.lang !== DEFAULT_SUB_LANGS);
+	const recheckNoCaptions = Boolean(options.recheckNoCaptions || nonDefaultLang);
+	const fetchOptions = (signal: AbortSignal) => ({
+		aliases: options.aliases,
+		signal,
+		...(options.lang !== undefined ? { lang: options.lang } : {})
+	});
 
 	// Both start at the configured ceiling — that is what a configured ceiling is for — and
 	// narrow only when the provider or the network gives a reason to.
@@ -325,8 +335,8 @@ export async function runIngestPipeline(
 	for (const row of rows) {
 		if (blockedFetch.has(row.id) || blockedExtract.has(row.id)) continue;
 		const work = workFor(row, {
-			recheckNoCaptions: options.recheckNoCaptions,
-			hasTranscript: existsSync(transcriptPath(row.id))
+			recheckNoCaptions,
+			hasTranscript: existsSync(transcriptPath(row.id, undefined, options.lang))
 		});
 		if (work === "fetch") needsFetch.add(row.id);
 		else if (work === "extract") needsExtract.add(row.id);
@@ -382,7 +392,7 @@ export async function runIngestPipeline(
 			const release = await options.limiter.acquire("youtube", fetchLimit, { signal });
 			try {
 				await options.limiter.pace("youtube", settings.fetchPacingMs, { signal });
-				result = await fetchSource(options.slug, id, { aliases: options.aliases, signal });
+				result = await fetchSource(options.slug, id, fetchOptions(signal));
 			} finally {
 				release();
 			}
@@ -451,7 +461,7 @@ export async function runIngestPipeline(
 				const text = await options.transcribe(id, signal).catch(() => null);
 				metrics.record("transcribe", metrics.now() - started, { ok: !!(text && text.trim()) });
 				if (text && text.trim()) {
-					atomicCache(transcriptPath(id), text.trim());
+					atomicCache(transcriptPath(id, undefined, options.lang), text.trim());
 					acceptFetched();
 					return;
 				}
@@ -492,8 +502,9 @@ export async function runIngestPipeline(
 
 	/** Read a cached transcript, restoring it once if it vanished mid-run. */
 	const readTranscript = async (id: string): Promise<string | null> => {
+		const path = transcriptPath(id, undefined, options.lang);
 		try {
-			const text = readFileSync(transcriptPath(id), "utf8");
+			const text = readFileSync(path, "utf8");
 			if (text.trim()) return text;
 		} catch {
 			/* fall through to a restore */
@@ -505,7 +516,7 @@ export async function runIngestPipeline(
 			const release = await options.limiter.acquire("youtube", fetchLimit, { signal });
 			try {
 				await options.limiter.pace("youtube", settings.fetchPacingMs, { signal });
-				restored = await fetchSource(options.slug, id, { aliases: options.aliases, signal });
+				restored = await fetchSource(options.slug, id, fetchOptions(signal));
 			} finally {
 				release();
 			}
@@ -514,7 +525,7 @@ export async function runIngestPipeline(
 		}
 		if (!restored?.ok) return null;
 		try {
-			return readFileSync(transcriptPath(id), "utf8");
+			return readFileSync(path, "utf8");
 		} catch {
 			return null;
 		}

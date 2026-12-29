@@ -12,6 +12,7 @@ import { appendFileSync, writeFileSync, existsSync, readFileSync } from "node:fs
 import { join } from "node:path";
 const args = process.argv.slice(2);
 if (process.argv[1].endsWith("yt-dlp")) {
+ if (process.env.YTD_FIXTURE_YTDLP_ARGS) appendFileSync(process.env.YTD_FIXTURE_YTDLP_ARGS, JSON.stringify(args)+"\\n");
  const url=args.at(-1);
  const ids=["dQw4w9WgXcQ","0Rqoe5quCJQ","W1gW1dHRsOw"];
  const id=new URL(url).searchParams.get("v") || ids[0];
@@ -57,7 +58,7 @@ if (process.argv[1].endsWith("yt-dlp")) {
   for(const video of listed) console.log(JSON.stringify(item(video)));
  }
  else if (args.includes("--dump-single-json") || args.includes("--dump-json")) console.log(JSON.stringify(metadata));
- else { const template=args[args.indexOf("-o")+1]; writeFileSync(template.replace("%(ext)s","en.json3"),JSON.stringify({events:[{segs:[{utf8:"Reusable useful material"}]}]})); writeFileSync(template.replace("%(ext)s","info.json"),JSON.stringify(metadata)); }
+ else { const template=args[args.indexOf("-o")+1]; const lang=args[args.indexOf("--sub-langs")+1]; if (process.env.YTD_FIXTURE_ONLY_LANG && lang !== process.env.YTD_FIXTURE_ONLY_LANG) { /* simulate no captions for default language */ } else { writeFileSync(template.replace("%(ext)s",lang+".json3"),JSON.stringify({events:[{segs:[{utf8:"Reusable useful material"}]}]})); writeFileSync(template.replace("%(ext)s","info.json"),JSON.stringify(metadata)); } }
 } else {
  const prompt=await new Response(Bun.stdin.stream()).text();
  appendFileSync(process.env.YTD_FIXTURE_CALLS,prompt.split("\\n")[0]+"\\n");
@@ -1894,6 +1895,187 @@ test.skipIf(!hasPalacePrerequisite)(
 			expect(bad.code).toBe(1);
 			expect(bad.stderr).toContain("not a directory");
 			expect(readFileSync(f.calls, "utf8")).toBe(calls);
+		} finally {
+			rmSync(f.root, { recursive: true, force: true });
+		}
+	},
+	180_000
+);
+
+test.skipIf(!hasPalacePrerequisite)(
+	"dry-run previews counts read-only with or without an agent and creates no output or manifest",
+	async () => {
+		const f = createCliFixture();
+		const outDir = join(f.root, "dry-out");
+		const ytdlpArgsFile = join(f.root, "ytdlp-args.jsonl");
+		const channel = "https://youtube.com/@fixture";
+		try {
+			// Remove saved agent selection (keeping custom adapter registered) so dry-run proves it needs no configured agent.
+			const savedConfig = JSON.parse(readFileSync(join(f.configDir, "config.json"), "utf8")) as {
+				version: number;
+				adapters: Record<string, unknown>;
+			};
+			writeFileSync(
+				join(f.configDir, "config.json"),
+				JSON.stringify({ version: savedConfig.version, recent: [], adapters: savedConfig.adapters })
+			);
+			const env = { ...f.env, YTD_FIXTURE_MULTI: "1", YTD_FIXTURE_YTDLP_ARGS: ytdlpArgsFile };
+			const dry = await runCommand(
+				[
+					process.execPath,
+					f.cli,
+					channel,
+					"--dry-run",
+					"--output",
+					outDir,
+					"--no-shorts",
+					"--limit",
+					"1",
+					"--lang",
+					"es"
+				],
+				{ env, timeoutMs: 60_000 }
+			);
+			expect(dry.stderr).toBe("");
+			expect(dry.code).toBe(0);
+			expect(dry.stdout).toContain("Dry run:");
+			expect(dry.stdout).toContain(`source`);
+			expect(dry.stdout).toContain(`${outDir} (directory, flag)`);
+			expect(dry.stdout).toContain("(not configured)");
+			expect(dry.stdout).toContain("videos");
+			expect(dry.stdout).toContain("es");
+			expect(dry.stdout).toContain("limit");
+			expect(dry.stdout).toMatch(/discovered\s+1/);
+			expect(dry.stdout).toMatch(/already distilled\s+0/);
+			expect(dry.stdout).toMatch(/new to process\s+1/);
+			expect(existsSync(outDir)).toBe(false);
+			expect(existsSync(join(f.configDir, "data", "library", "manifest.sqlite"))).toBe(false);
+			expect(existsSync(f.calls)).toBe(false);
+			const ytdlpCalls = readFileSync(ytdlpArgsFile, "utf8")
+				.trim()
+				.split("\n")
+				.map((l) => JSON.parse(l) as string[]);
+			expect(ytdlpCalls.every((args) => args.includes("--flat-playlist"))).toBe(true);
+			expect(ytdlpCalls.some((args) => args.at(-1)?.endsWith("/shorts"))).toBe(false);
+
+			// Seed a local field-notes file containing one video ID and verify dry-run counts it as distilled.
+			mkdirSync(join(outDir, "content"), { recursive: true });
+			writeFileSync(
+				join(outDir, "content", "field-notes.md"),
+				"- **[M1]** Fixture (`dQw4w9WgXcQ`) — YouTube `dQw4w9WgXcQ` (2026-01-01)\n"
+			);
+			const dryWithAgent = await runCommand(
+				[
+					process.execPath,
+					f.cli,
+					channel,
+					"--dry-run",
+					"--output",
+					outDir,
+					"--agent",
+					"fixture",
+					"--model",
+					"fixture-model",
+					"--limit",
+					"2",
+					"--no-shorts"
+				],
+				{
+					env: {
+						...env,
+						YTD_FIXTURE_YTDLP_ARGS: join(f.root, "ytdlp-args-2.jsonl")
+					},
+					timeoutMs: 60_000
+				}
+			);
+			expect(dryWithAgent.stderr).toBe("");
+			expect(dryWithAgent.code).toBe(0);
+			expect(dryWithAgent.stdout).toContain("fixture");
+			expect(dryWithAgent.stdout).toMatch(/discovered\s+2/);
+			expect(dryWithAgent.stdout).toMatch(/already distilled\s+1/);
+			expect(dryWithAgent.stdout).toMatch(/new to process\s+1/);
+			expect(existsSync(f.calls)).toBe(false);
+			expect(existsSync(join(f.configDir, "data", "library", "manifest.sqlite"))).toBe(false);
+		} finally {
+			rmSync(f.root, { recursive: true, force: true });
+		}
+	},
+	180_000
+);
+
+test.skipIf(!hasPalacePrerequisite)(
+	"limit preserves full inventory, no-shorts skips shorts tab, and lang rechecks no_captions",
+	async () => {
+		const f = createCliFixture();
+		const outDir = join(f.root, "out");
+		const ytdlpArgsFile = join(f.root, "ytdlp-args.jsonl");
+		const channel = "https://youtube.com/@fixture";
+		try {
+			const env = { ...f.env, YTD_FIXTURE_MULTI: "1", YTD_FIXTURE_YTDLP_ARGS: ytdlpArgsFile };
+			// Full run writes a complete .list.jsonl inventory (3 videos).
+			const full = await runCommand([process.execPath, f.cli, channel, "--output", outDir], {
+				env,
+				timeoutMs: 60_000
+			});
+			expect(full.stderr).toBe("");
+			expect(full.code).toBe(0);
+			const discoveryDir = join(f.configDir, "data", "discovery");
+			const listFile = (await Array.fromAsync(new Bun.Glob("*.list.jsonl").scan(discoveryDir)))[0];
+			expect(listFile).toBeTruthy();
+			const fullList = readFileSync(join(discoveryDir, listFile!), "utf8");
+			expect(fullList.trim().split("\n")).toHaveLength(3);
+
+			// Limited + --no-shorts run must not overwrite .list.jsonl or request /shorts or warn partial.
+			writeFileSync(ytdlpArgsFile, "");
+			const limited = await runCommand(
+				[process.execPath, f.cli, channel, "--output", outDir, "--limit", "1", "--no-shorts"],
+				{ env, timeoutMs: 60_000 }
+			);
+			expect(limited.stderr).toBe("");
+			expect(limited.code).toBe(0);
+			expect(limited.stdout).not.toContain("Partial listing staged");
+			expect(readFileSync(join(discoveryDir, listFile!), "utf8")).toBe(fullList);
+			const limitedYtdlp = readFileSync(ytdlpArgsFile, "utf8")
+				.trim()
+				.split("\n")
+				.map((l) => JSON.parse(l) as string[]);
+			expect(limitedYtdlp.some((args) => args.at(-1)?.endsWith("/shorts"))).toBe(false);
+
+			// --lang rechecks a video previously recorded as no_captions under the default language.
+			const langFixture = createCliFixture();
+			try {
+				const single = "https://youtu.be/0Rqoe5quCJQ";
+				const langArgsFile = join(langFixture.root, "ytdlp-lang-args.jsonl");
+				const langEnv = {
+					...langFixture.env,
+					YTD_FIXTURE_ONLY_LANG: "es",
+					YTD_FIXTURE_YTDLP_ARGS: langArgsFile
+				};
+				const noCapOut = join(langFixture.root, "lang-out");
+				const first = await runCommand(
+					[process.execPath, langFixture.cli, single, "--output", noCapOut],
+					{ env: langEnv, timeoutMs: 60_000 }
+				);
+				expect(first.code).toBe(0);
+				expect(first.stdout).toContain("1 video without captions");
+
+				writeFileSync(langArgsFile, "");
+				const second = await runCommand(
+					[process.execPath, langFixture.cli, single, "--output", noCapOut, "--lang", "es"],
+					{ env: langEnv, timeoutMs: 60_000 }
+				);
+				expect(second.stderr).toBe("");
+				expect(second.code).toBe(0);
+				expect(second.stdout).toContain("1 source distilled");
+				const langYtdlp = readFileSync(langArgsFile, "utf8")
+					.trim()
+					.split("\n")
+					.map((l) => JSON.parse(l) as string[]);
+				const fetchCall = langYtdlp.find((args) => args.includes("--sub-langs"));
+				expect(fetchCall?.[fetchCall.indexOf("--sub-langs") + 1]).toBe("es");
+			} finally {
+				rmSync(langFixture.root, { recursive: true, force: true });
+			}
 		} finally {
 			rmSync(f.root, { recursive: true, force: true });
 		}

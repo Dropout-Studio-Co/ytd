@@ -23,7 +23,8 @@ of its own and sends nothing to a service of its own.
 - Node.js or Deno, which `yt-dlp` uses to read YouTube.
 - One coding-agent CLI installed and already signed in: Claude, Codex, Pi or OpenCode.
 - A Git notes repository at `~/Desktop/projects/mind-palace` that has a `scripts/mind-palace-sync`
-  script supporting `--require-unchanged-base`.
+  script supporting `--require-unchanged-base` — or any local directory passed via `--output` /
+  `-o`, `YTD_OUTPUT_DIR`, or `ytd settings --output`.
 - FFmpeg on your `PATH`, only if you use `--transcribe`.
 
 ## Install
@@ -47,8 +48,11 @@ ytd 'https://youtu.be/VIDEO_ID'
 Save your choice so later runs skip the picker, or add your own wrapper script as an agent:
 
 ```sh
-ytd settings                       # remember agent, model and effort
-ytd agents add                     # register a trusted command as an agent
+ytd settings                                 # interactive agent, model, effort and output picker
+ytd settings --show                          # show saved agent and resolved output (no TTY needed)
+ytd settings --output ~/notes                # save a default output directory (no TTY needed)
+ytd settings --reset-output                  # revert to default Mind Palace (no TTY needed)
+ytd agents add                               # register a trusted command as an agent
 ytd --help
 ```
 
@@ -57,6 +61,8 @@ Skip the picker with explicit arguments:
 ```sh
 ytd 'https://youtu.be/VIDEO_ID' --agent claude --model opus --effort high
 ytd 'https://youtu.be/VIDEO_ID' --agent codex --model YOUR_MODEL_ID
+ytd 'https://www.youtube.com/@creator' --output ~/notes --limit 10 --no-shorts --lang es,en
+ytd 'https://www.youtube.com/@creator' --dry-run
 ```
 
 Changing agent requires `--model`. For videos with no usable captions, opt in to local
@@ -67,6 +73,25 @@ ytd 'https://youtu.be/VIDEO_ID' --transcribe \
   --whisper-command /path/to/whisper-cli --whisper-model /path/to/model.bin
 ```
 
+Discovery, language, and preview flags:
+
+- `--output PATH` / `-o PATH` — write notes to a custom directory or Mind Palace repo.
+  Precedence: `--output`/`-o` > `YTD_OUTPUT_DIR` > saved `outputDir` > default Mind Palace.
+  Non-Palace directories receive append-only `<outputDir>/<room>/field-notes.md` files with global
+  `[Mn]` IDs, `## ⚠️ Halal gate`, and idempotent recovery markers; directories containing `.git`
+  and `scripts/mind-palace-sync` use transactional Mind Palace publication.
+- `--limit N` — stop discovery cleanly after at most `N` distinct videos (`1..100000`) without
+  marking the run partial or overwriting a full channel `.list.jsonl` inventory.
+- `--no-shorts` — exclude the `shorts` tab when enumerating a channel (no-op for playlists and
+  single videos).
+- `--lang CODES` — subtitle language selector passed to `yt-dlp --sub-langs` (safe characters
+  only, cannot start with `-`). Non-default values use isolated per-language cache files and
+  re-check previously `no_captions` rows.
+- `--dry-run` — preview source, resolved output destination/mode, agent/model (works even when no
+  agent is configured), tabs, lang, limit, and discovered vs already-distilled counts read-only,
+  without creating output directories, fetching transcripts, calling any AI agent, or mutating
+  SQLite or notes.
+
 Optional limits and reports: `--fetch-concurrency N`, `--extract-concurrency N`,
 `--fetch-pacing-ms N`, `--max-attempts N`, `--context-tokens N`, `--timeout-ms N`, `--perf`,
 `--verbose`.
@@ -75,6 +100,7 @@ Optional limits and reports: `--fetch-concurrency N`, `--extract-concurrency N`,
 
 ytd has no API keys of its own; model credentials stay in your agent CLI.
 
+- `YTD_OUTPUT_DIR` overrides saved `outputDir` (and is overridden by `--output` / `-o`).
 - `YTD_UI=plain` or `YTD_UI=styled` forces plain or styled output.
 - `NO_COLOR=1` turns colour off. Plain output is automatic when output is not a terminal, in CI,
   or with `TERM=dumb`.

@@ -3,7 +3,13 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCommand } from "../src/process.ts";
-import { metadataDetail, readSingleMetadata, type enumerate } from "../src/enumerate.ts";
+import {
+	discoverStream,
+	enumerateChannelStream,
+	metadataDetail,
+	readSingleMetadata,
+	type enumerate
+} from "../src/enumerate.ts";
 import { envWithPath, writeFakeExecutable } from "./fake-exec.ts";
 
 const channel = "https://www.youtube.com/@fixture";
@@ -273,4 +279,110 @@ test("cancelling a channel listing stops enumeration before the next tab", async
 	expect(result.code).toBe(1);
 	expect(result.stderr).toContain("Listing cancelled");
 	expect(result.calls).toHaveLength(1);
+}, 60_000);
+
+test("limit caps distinct discovered videos across tabs without marking partial or fetching later tabs", async () => {
+	const root = mkdtempSync(join(tmpdir(), "ytd-enumerate-limit-"));
+	try {
+		writeFakeExecutable(
+			root,
+			"yt-dlp",
+			`import {appendFileSync, readFileSync} from "node:fs";
+const args=process.argv.slice(2);
+appendFileSync(process.env.YTD_LISTING_CALLS,JSON.stringify(args)+"\\n");
+const response=JSON.parse(readFileSync(process.env.YTD_LISTING_RESPONSES,"utf8"))[args.at(-1)];
+if(!response) { console.error("Unexpected URL: "+args.at(-1)); process.exit(3); }
+for(const row of response.rows ?? []) console.log(JSON.stringify(row));
+if(response.wait) { setInterval(()=>{},1000); await new Promise(()=>{}); }
+process.exit(response.code ?? 0);
+`
+		);
+		const source = join(import.meta.dir, "../src/enumerate.ts");
+		const data = join(root, "responses.json");
+		const calls = join(root, "calls.jsonl");
+		// Videos tab emits 2 items (with a duplicate of first) then hangs; shorts tab should never run.
+		writeFileSync(
+			data,
+			JSON.stringify({
+				[`${channel}/videos`]: { rows: [first, first, second, third], wait: true },
+				[`${channel}/shorts`]: { rows: [third] }
+			})
+		);
+		const run = async (limit: number, outerAbort = false) => {
+			writeFileSync(calls, "");
+			const cmd = await runCommand(
+				[
+					process.execPath,
+					"-e",
+					`import {discoverStream, enumerateChannelStream} from ${JSON.stringify(source)};
+const controller=new AbortController();
+if(process.env.YTD_OUTER_ABORT) setTimeout(()=>controller.abort(), 100);
+const items=[];
+try {
+ const res=await discoverStream(process.argv[1],["videos","shorts"],controller.signal,(batch)=>{items.push(...batch);},{limit:Number(process.argv[2])});
+ console.log(JSON.stringify({res,ids:items.map(i=>i.id)}));
+} catch(error) { console.error(error.message); process.exitCode=1; }`,
+					channel,
+					String(limit)
+				],
+				{
+					env: {
+						...envWithPath(root),
+						YTD_LISTING_RESPONSES: data,
+						YTD_LISTING_CALLS: calls,
+						YTD_OUTER_ABORT: outerAbort ? "1" : ""
+					},
+					timeoutMs: process.platform === "win32" ? 30_000 : 10_000
+				}
+			);
+			return {
+				...cmd,
+				calls: readFileSync(calls, "utf8")
+					.trim()
+					.split("\n")
+					.filter(Boolean)
+					.map((line) => JSON.parse(line) as string[])
+			};
+		};
+
+		// Exact cap inside a tab that would otherwise keep running: clean result, partial=false, 1 tab called.
+		const capped = await run(2);
+		expect(capped.code).toBe(0);
+		const parsed = JSON.parse(capped.stdout) as {
+			res: Awaited<ReturnType<typeof discoverStream>>;
+			ids: string[];
+		};
+		expect(parsed.ids).toEqual([first.id, second.id]);
+		expect(parsed.res.discovered).toBe(2);
+		expect(parsed.res.partial).toBe(false);
+		expect(parsed.res.listingFailures).toEqual([]);
+		expect(capped.calls).toHaveLength(1);
+		expect(capped.calls[0].at(-1)).toBe(`${channel}/videos`);
+
+		// Across tabs: duplicate in shorts is skipped and total caps cleanly across both tabs.
+		writeFileSync(
+			data,
+			JSON.stringify({
+				[`${channel}/videos`]: { rows: [first] },
+				[`${channel}/shorts`]: { rows: [first, second, third] }
+			})
+		);
+		const across = await run(2);
+		expect(across.code).toBe(0);
+		const parsedAcross = JSON.parse(across.stdout) as {
+			res: Awaited<ReturnType<typeof enumerateChannelStream>>;
+			ids: string[];
+		};
+		expect(parsedAcross.ids).toEqual([first.id, second.id]);
+		expect(parsedAcross.res.partial).toBe(false);
+		expect(across.calls).toHaveLength(2);
+
+		// Outer cancellation still throws Listing cancelled even when limit is set.
+		writeFileSync(data, JSON.stringify({ [`${channel}/videos`]: { rows: [], wait: true } }));
+		const cancelled = await run(2, true);
+		expect(cancelled.code).toBe(1);
+		expect(cancelled.stderr).toContain("Listing cancelled");
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
 }, 60_000);

@@ -12,9 +12,17 @@ palace-wide deduplication → halal gate → transactional, remotely verified ro
 
 See README.md for user commands, recovery, settings, and isolation details. Preserve:
 
-- `ytd <url>` and bare `ytd` guided terminal workflow; `ytd settings`, `ytd agents add`.
+- `ytd <url>` and bare `ytd` guided terminal workflow; `ytd settings [--show | --output PATH | -o PATH | --reset-output]`, `ytd agents add`.
 - One explicitly selected supported agent or trusted custom command and model per run.
 - Optional `--agent`, `--model`, `--effort`; no fallback or auth/provider/billing changes.
+- Output destination resolves with precedence `--output`/`-o` > `YTD_OUTPUT_DIR` > saved `outputDir` >
+  default Mind Palace (`~/Desktop/projects/mind-palace`); default runs stay in fail-closed palace
+  mode, Mind Palace repos (`.git` + `scripts/mind-palace-sync`) publish transactionally, and other
+  directories receive append-only `<outputDir>/<room>/field-notes.md` files.
+- Discovery and preview flags: `--limit N` (`1..100000`, clean stop without marking partial or
+  overwriting `.list.jsonl`), `--no-shorts` (skips channel shorts tab; no-op for playlists/single
+  videos), `--lang CODES` (validated yt-dlp `--sub-langs`, isolated cache paths, re-checks
+  `no_captions`), and `--dry-run` (read-only preview working without a configured agent).
 - Removed agents are migrated out of saved settings with a backup and never replaced silently.
 - Unknown context defaults to 8k; complete assembled prompts must fit including reserves.
 - State is local under `~/.ytd/`: config, global per-video caches, SQLite runs/checkpoints/receipts.
@@ -54,6 +62,7 @@ See README.md for user commands, recovery, settings, and isolation details. Pres
 - `manifest.ts`: SQLite transactions for runs, candidates, stages, migrations and publication receipts.
 - `distill.ts`: extraction/glean, complete validation, prompt budgeting, synthesis and cached shard comparisons.
 - `palace.ts`: deterministic rendering, canonical snapshots, locked append/publication and remote verification.
+- `output.ts`: output path/mode/precedence resolution, writability checks, local directory append/recovery/verification and read-only source ID scan.
 - `config.ts`: local paths, routing rooms, fetch defaults and Node discovery for yt-dlp.
 
 ## Code style

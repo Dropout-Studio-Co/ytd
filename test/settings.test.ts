@@ -105,7 +105,7 @@ test("non-interactive runs never call picker or choose a default", async () => {
 		["https://youtu.be/abcdefghijk", "--agent", "codex", "--model", "custom/exact"],
 		{ path, ui, interactive: false }
 	);
-	expect(result?.profile.model).toBe("custom/exact");
+	expect(result?.profile?.model).toBe("custom/exact");
 	await expect(
 		resolveCli(["--agent", "codex", "--model", "custom/exact"], { path, ui, interactive: false })
 	).rejects.toThrow("Usage:");
@@ -241,7 +241,7 @@ test("same-model picker reselection preserves saved limits and resumes its sourc
 			expect(
 				manifest.beginRun(
 					{
-						profile: { ...result!.profile, routing: { fingerprint: "new" } },
+						profile: { ...result!.profile!, routing: { fingerprint: "new" } },
 						source,
 						videoIds: ["video"]
 					},
@@ -944,7 +944,7 @@ test("selected models keep full catalog names with snapshot suffixes and show th
 	expect(legacyMessage).toBe(
 		"opencode / DeepSeek V4.1 Flash 1214 (opencode-go/deepseek-v4.1-flash)"
 	);
-	expect(legacy?.profile.modelLabel).toBe("DeepSeek V4.1 Flash 1214");
+	expect(legacy?.profile?.modelLabel).toBe("DeepSeek V4.1 Flash 1214");
 	expect(loadSettings(legacyPath).selected).toEqual(selected);
 });
 

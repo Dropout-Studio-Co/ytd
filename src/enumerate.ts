@@ -269,8 +269,14 @@ export async function enumerateChannelStream(
 		beginRequest?: (signal: AbortSignal | undefined) => Promise<() => void>;
 		/** How long a partial batch may wait before it is delivered. */
 		flushIntervalMs?: number;
+		/** Stop discovery cleanly once this many distinct videos have been seen. */
+		limit?: number;
 	} = {}
 ): Promise<ListingStreamResult> {
+	if (options.limit !== undefined && (!Number.isSafeInteger(options.limit) || options.limit < 1)) {
+		throw new Error("Limit must be a positive integer.");
+	}
+	const limit = options.limit;
 	const batchSize = Math.max(1, Math.floor(options.batchSize ?? 200));
 	// Rows already discovered are handed on within a second, not only once a full batch fills.
 	// Without this, a channel smaller than one batch could not start any downstream work until its
@@ -284,6 +290,7 @@ export async function enumerateChannelStream(
 	let discovered = 0;
 	let partial = false;
 	for (const { tab, url } of tabUrls(value, tabs)) {
+		if (limit !== undefined && seen.size >= limit) break;
 		let batch: VideoItem[] = [];
 		let count = 0;
 		const flush = () => {
@@ -297,16 +304,24 @@ export async function enumerateChannelStream(
 				perTab: { ...perTab, [tab]: count }
 			});
 		};
-		const request = await options.beginRequest?.(signal);
+		const tabAbort = new AbortController();
+		let limitReached = false;
+		const onOuterAbort = () => tabAbort.abort(signal?.reason);
+		if (signal?.aborted) tabAbort.abort(signal.reason);
+		else signal?.addEventListener("abort", onOuterAbort, { once: true });
+		const request = await options.beginRequest?.(tabAbort.signal).catch((error) => {
+			signal?.removeEventListener("abort", onOuterAbort);
+			throw error;
+		});
 		const flusher = setInterval(flush, flushIntervalMs);
 		flusher.unref?.();
 		let result;
 		try {
 			result = await streamCommand(
 				["yt-dlp", ...jsRuntimeArgs(), "--flat-playlist", "--dump-json", url],
-				{ signal, timeoutMs: 15 * 60_000 },
+				{ signal: tabAbort.signal, timeoutMs: 15 * 60_000 },
 				(line) => {
-					if (!line.trim()) return;
+					if (limitReached || !line.trim()) return;
 					let item: VideoItem | null;
 					try {
 						item = metadataItem(JSON.parse(line));
@@ -338,13 +353,26 @@ export async function enumerateChannelStream(
 						perTab: { ...perTab, [tab]: count }
 					});
 					if (batch.length >= batchSize) flush();
+					if (limit !== undefined && seen.size >= limit) {
+						limitReached = true;
+						flush();
+						tabAbort.abort();
+					}
 				}
 			);
 		} finally {
 			clearInterval(flusher);
 			request?.();
+			signal?.removeEventListener("abort", onOuterAbort);
 		}
-		if (result.cancelled) throw new Error("Listing cancelled.");
+		if (signal?.aborted || (result.cancelled && !limitReached)) {
+			throw new Error("Listing cancelled.");
+		}
+		if (limitReached) {
+			flush();
+			perTab[tab] = count;
+			break;
+		}
 		const errors = result.stderr.split(/\r?\n/).filter((line) => line.startsWith("ERROR:"));
 		const absentTab =
 			(tab === "videos" || tab === "shorts") &&
@@ -453,6 +481,8 @@ export async function discoverStream(
 		onProgress?: (progress: ListingProgress) => void;
 		/** Applied to every listing and metadata request this discovery makes. */
 		beginRequest?: (signal: AbortSignal | undefined) => Promise<() => void>;
+		/** Stop discovery cleanly once this many distinct videos have been seen. */
+		limit?: number;
 	} = {}
 ): Promise<DiscoveryResult> {
 	const source = canonicalSource(value);
