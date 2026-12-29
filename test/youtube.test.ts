@@ -221,7 +221,7 @@ test("transcriptPath isolates non-default languages, rejects unsafe codes, and p
 		expect(transcriptPath(id, root, "en.*")).toBe(defaultPath);
 		const esPath = transcriptPath(id, root, "es,en");
 		expect(esPath).not.toBe(defaultPath);
-		expect(esPath).toMatch(/videos\/0Rqoe5quCJQ\.[0-9a-f]{8}\.txt$/);
+		expect(esPath).toMatch(/videos[/\\]0Rqoe5quCJQ\.[0-9a-f]{8}\.txt$/);
 		expect(transcriptPath(id, root, "bn")).not.toBe(esPath);
 
 		for (const bad of ["", "-en", "--exec=id", "en es", "en;rm", "../en"]) {
