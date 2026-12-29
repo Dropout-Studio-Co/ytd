@@ -298,7 +298,7 @@ test("searchable installed-agent/model picker offers exact entry and persists ef
 		installed: (name) => name === "pi",
 		models: async () => [{ id: "provider/suggested", contextTokens: 128000 }]
 	});
-	expect(calls).toEqual(["Agent", "Model", "Effort"]);
+	expect(calls).toEqual(["Agent", "Model", "Effort", "Output destination"]);
 	expect(loadSettings(path).selected).toEqual({
 		agent: "pi",
 		model: "provider/非常に長いモデル名-αβγ",
@@ -401,6 +401,7 @@ test("picker offers model-specific variants and discovery hints", async () => {
 				);
 				return "opencode/free";
 			}
+			if (message === "Output destination") return "__default__";
 			expect(choices.map((o) => o.value)).toEqual(["__default__", "low", "max", "__exact__"]);
 			return "max";
 		},
@@ -461,7 +462,7 @@ test("an OpenCode model ID with #variant skips the effort step", async () => {
 		},
 		models: async () => [{ id: "opencode/free", variants: ["low", "max"] }]
 	});
-	expect(calls).toEqual(["Agent", "Model"]);
+	expect(calls).toEqual(["Agent", "Model", "Output destination"]);
 	expect(loadSettings(path).selected).toEqual({ agent: "opencode", model: "opencode/free#max" });
 });
 
@@ -554,6 +555,7 @@ test("no connected provider offers OpenCode's own login, then re-reads providers
 				return "login";
 			}
 			if (message === "Model") return "opencode/free";
+			if (message === "Output destination") return "__default__";
 			expect(choices.map((o) => o.value)).toEqual(["__default__", "high", "__exact__"]);
 			return "high";
 		},
@@ -592,7 +594,8 @@ test("no connected provider offers OpenCode's own login, then re-reads providers
 		"login",
 		"models",
 		"Model",
-		"Effort"
+		"Effort",
+		"Output destination"
 	]);
 	expect(loadSettings(path).selected).toEqual({
 		agent: "opencode",
@@ -721,7 +724,7 @@ test("models split by provider only when OpenCode reports several providers", as
 			}
 		}
 	});
-	expect(events).toEqual(["Agent", "Provider", "Model", "Effort"]);
+	expect(events).toEqual(["Agent", "Provider", "Model", "Effort", "Output destination"]);
 	expect(loadSettings(path).selected).toEqual({
 		agent: "opencode",
 		model: "opencode-go/go-only",
@@ -750,6 +753,7 @@ test("refreshing the OpenCode catalog re-reads models without restarting", async
 					return choices.some((o) => o.value === "opencode/second")
 						? "opencode/second"
 						: "__refresh__";
+				if (message === "Output destination") return "__default__";
 				expect(choices).toEqual([
 					{ value: "__default__", label: "Use configured agent default" },
 					{ value: "__exact__", label: "Enter exact effort/variant" }
@@ -832,7 +836,8 @@ test("a user with Zen connected can add Go without leaving ytd; existing auth is
 		"inspect",
 		"Provider",
 		"Model",
-		"Effort"
+		"Effort",
+		"Output destination"
 	]);
 	expect(loadSettings(path).selected).toEqual({
 		agent: "opencode",
@@ -1097,4 +1102,107 @@ test("picker display text is bounded and inert, while every value stays exact", 
 		hint: "listed variant",
 		disabled: true
 	});
+});
+
+test("loadSettings validates outputDir without rewriting invalid files", () => {
+	const path = configPath();
+	const customDir = join(dirname(path), "notes");
+	saveSettings({ version: 1, recent: [], adapters: {}, outputDir: customDir }, path);
+	expect(loadSettings(path).outputDir).toBe(customDir);
+
+	for (const bad of ["", "   ", "bad\u0000dir", "~nobody/notes", 123]) {
+		const raw = JSON.stringify({ version: 1, recent: [], adapters: {}, outputDir: bad });
+		writeFileSync(path, raw);
+		expect(() => loadSettings(path), JSON.stringify(bad)).toThrow();
+		expect(readFileSync(path, "utf8")).toBe(raw);
+	}
+});
+
+test("non-interactive settings --output, --show, and --reset-output work without a TTY", async () => {
+	const path = configPath();
+	const customDir = join(dirname(path), "custom-out");
+	const filePath = join(dirname(path), "a-file");
+	writeFileSync(filePath, "not a dir");
+	const out: string[] = [];
+	const present = new Presenter(
+		{ styled: false, live: false, color: false, unicode: false, width: 100 },
+		{ out: (line) => void out.push(line), err: () => {} }
+	);
+	const noUi: Picker = {
+		select: async () => {
+			throw new Error("picker must not open");
+		},
+		text: async () => {
+			throw new Error("picker must not open");
+		}
+	};
+
+	await expect(
+		resolveCli(["settings", "--output", filePath], { path, interactive: false, ui: noUi, present })
+	).rejects.toThrow("not a directory");
+	expect(existsSync(path)).toBe(false);
+
+	await resolveCli(["settings", "--output", customDir], {
+		path,
+		interactive: false,
+		ui: noUi,
+		present
+	});
+	expect(loadSettings(path).outputDir).toBe(customDir);
+
+	out.length = 0;
+	await resolveCli(["settings", "--show"], { path, interactive: false, ui: noUi, present });
+	expect(out.join("\n")).toContain(customDir);
+	expect(out.join("\n")).toContain("settings");
+
+	await resolveCli(["settings", "--reset-output"], {
+		path,
+		interactive: false,
+		ui: noUi,
+		present
+	});
+	expect(loadSettings(path).outputDir).toBeUndefined();
+});
+
+test("interactive settings manages Output destination (set, keep, reset, reject file, cancel)", async () => {
+	const path = configPath();
+	const customDir = join(dirname(path), "picked-out");
+	const filePath = join(dirname(path), "existing-file");
+	writeFileSync(filePath, "file");
+	const runInteractive = (outputAction: string, textValue?: string) =>
+		resolveCli(["settings"], {
+			path,
+			interactive: true,
+			installed: (name) => name === "pi",
+			models: async () => [{ id: "m" }],
+			ui: {
+				select: async (message, choices, initial) => {
+					if (message === "Agent") return "pi";
+					if (message === "Model") return "m";
+					if (message === "Effort") return "__default__";
+					expect(message).toBe("Output destination");
+					if (loadSettings(path).outputDir) {
+						expect(choices.map((c) => c.value)).toEqual(["__keep__", "__default__", "__custom__"]);
+						expect(initial).toBe("__keep__");
+					} else {
+						expect(choices.map((c) => c.value)).toEqual(["__default__", "__custom__"]);
+						expect(initial).toBe("__default__");
+					}
+					return outputAction;
+				},
+				text: async () => textValue ?? ""
+			}
+		});
+
+	await expect(runInteractive("__custom__", filePath)).rejects.toThrow("not a directory");
+	expect(existsSync(path)).toBe(false);
+
+	await runInteractive("__custom__", customDir);
+	expect(loadSettings(path).outputDir).toBe(customDir);
+
+	await runInteractive("__keep__");
+	expect(loadSettings(path).outputDir).toBe(customDir);
+
+	await runInteractive("__default__");
+	expect(loadSettings(path).outputDir).toBeUndefined();
 });

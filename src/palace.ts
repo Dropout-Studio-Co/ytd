@@ -26,8 +26,8 @@ export interface RenderInput {
 	halalNotes: string[]; // halal-gate notes for this room's principles
 }
 
-export function fieldNotesPath(room: Room): string {
-	return join(PALACE_DIR, room, "field-notes.md");
+export function fieldNotesPath(room: Room, root = PALACE_DIR): string {
+	return join(root, room, "field-notes.md");
 }
 
 /** Highest [Mn] / [M-00n] source id present in a field-notes file. */
@@ -44,13 +44,13 @@ export function maxMInText(text: string): number {
  * Source ids are GLOBAL across the palace (the same video cited in content/ and craft/
  * shares one [Mn]), so the next id must be max+1 across every room's field-notes.
  */
-export async function globalMaxM(): Promise<number> {
+export async function globalMaxM(root = PALACE_DIR): Promise<number> {
 	let max = 0;
 	for await (const rel of new Bun.Glob("**/field-notes.md").scan({
-		cwd: PALACE_DIR,
+		cwd: root,
 		onlyFiles: true
 	})) {
-		max = Math.max(max, maxMInText(await Bun.file(join(PALACE_DIR, rel)).text()));
+		max = Math.max(max, maxMInText(await Bun.file(join(root, rel)).text()));
 	}
 	return max;
 }
@@ -238,11 +238,11 @@ export function sourceMappings(texts: string[]): Map<string, number> {
 	return mappings;
 }
 
-function publicationKey(input: Pick<PublishInput, "runId" | "room" | "channel">): string {
+export function publicationKey(input: Pick<PublishInput, "runId" | "room" | "channel">): string {
 	return `ytd-${digest(JSON.stringify([input.runId, input.room, input.channel]))}`;
 }
 
-function publicationBlock(text: string, marker: string): string | undefined {
+export function publicationBlock(text: string, marker: string): string | undefined {
 	const start = text.indexOf(marker);
 	const endMarker = marker.replace("<!-- ytd:", "<!-- /ytd:");
 	const end = text.indexOf(endMarker, start + marker.length);
@@ -253,7 +253,7 @@ function publicationBlock(text: string, marker: string): string | undefined {
 	return text.slice(start, end + endMarker.length);
 }
 
-function validatePublicationInput(input: PublishInput): void {
+export function validatePublicationInput(input: PublishInput): void {
 	if (
 		!ROOMS.includes(input.room) ||
 		!input.runId ||

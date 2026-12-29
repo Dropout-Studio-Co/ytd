@@ -191,3 +191,63 @@ test("local transcription is one explicit request with its own engine paths", as
 	const off = await resolveCli([source, "--whisper-model", "/m.bin"], { path, interactive: false });
 	expect(off?.run.transcription).toBeUndefined();
 });
+
+test("output flag accepts -o and --output, rejects duplicates, and validates command scope", async () => {
+	expect(parseArgs([source, "-o", "./notes"])).toEqual({
+		command: "run",
+		url: source,
+		output: "./notes"
+	});
+	expect(parseArgs([source, "--output=./notes"])).toEqual({
+		command: "run",
+		url: source,
+		output: "./notes"
+	});
+	expect(parseArgs(["settings", "--output", "~/yt"])).toEqual({
+		command: "settings",
+		output: "~/yt"
+	});
+	expect(parseArgs(["settings", "--show"])).toEqual({ command: "settings", show: true });
+	expect(parseArgs(["settings", "--reset-output"])).toEqual({
+		command: "settings",
+		resetOutput: true
+	});
+
+	for (const argv of [
+		[source, "-o", "a", "--output", "b"],
+		[source, "--output", "a", "-o=b"],
+		[source, "-o"],
+		[source, "-o="],
+		[source, "--output="],
+		[source, "--show"],
+		[source, "--reset-output"],
+		["agents", "add", "--output", "./notes"],
+		["agents", "add", "--show"],
+		["agents", "add", "--reset-output"],
+		["settings", "--output", "./notes", "--reset-output"],
+		["settings", "--show", "--output", "./notes"],
+		["settings", "--show", "--reset-output"]
+	]) {
+		expect(() => parseArgs(argv), argv.join(" ")).toThrow();
+	}
+
+	const path = configPath();
+	const selected = { agent: "claude", model: "opus" };
+	saveSettings({ version: 1, selected, recent: [selected], adapters: {} }, path);
+	const outDir = join(path, "..", "out");
+	const withFlag = await resolveCli([source, "-o", outDir], { path, interactive: false });
+	expect(withFlag?.run.output).toEqual({ dir: outDir, mode: "directory", source: "flag" });
+
+	const prevEnv = process.env.YTD_OUTPUT_DIR;
+	const envDir = join(path, "..", "from-env");
+	try {
+		process.env.YTD_OUTPUT_DIR = envDir;
+		const withEnv = await resolveCli([source], { path, interactive: false });
+		expect(withEnv?.run.output).toEqual({ dir: envDir, mode: "directory", source: "env" });
+		const overridden = await resolveCli([source, "--output", outDir], { path, interactive: false });
+		expect(overridden?.run.output).toEqual({ dir: outDir, mode: "directory", source: "flag" });
+	} finally {
+		if (prevEnv === undefined) delete process.env.YTD_OUTPUT_DIR;
+		else process.env.YTD_OUTPUT_DIR = prevEnv;
+	}
+});

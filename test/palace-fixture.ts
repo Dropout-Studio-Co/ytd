@@ -4,6 +4,7 @@ import {
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
+	readdirSync,
 	readFileSync,
 	writeFileSync
 } from "node:fs";
@@ -45,10 +46,12 @@ export function createPalaceFixture(options: { root?: string; source?: string } 
 	if (existsSync(integrityScript))
 		copyFileSync(integrityScript, join(source, "scripts", "validate-mind-palace"));
 	mkdirSync(join(source, ".githooks"));
-	for (const hook of ["pre-commit", "pre-push", "post-commit"]) {
-		const original = join(PALACE_DIR, ".githooks", hook);
-		copyFileSync(original, join(source, ".githooks", hook));
-		chmodSync(join(source, ".githooks", hook), 0o755);
+	const hooksDir = join(PALACE_DIR, ".githooks");
+	for (const entry of readdirSync(hooksDir, { withFileTypes: true })) {
+		if (!entry.isFile()) continue;
+		const dest = join(source, ".githooks", entry.name);
+		copyFileSync(join(hooksDir, entry.name), dest);
+		chmodSync(dest, 0o755);
 	}
 	mkdirSync(join(source, "content"));
 	mkdirSync(join(source, "unrelated-room"));

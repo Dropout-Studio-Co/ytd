@@ -1,7 +1,14 @@
 #!/usr/bin/env bun
 import { existsSync } from "node:fs";
-import { join } from "node:path";
-import { CONCURRENCY, DATA_DIR, DEFAULTS, type ConcurrencySettings, type Room } from "./config.ts";
+import { join, resolve } from "node:path";
+import {
+	CONCURRENCY,
+	DATA_DIR,
+	DEFAULTS,
+	PALACE_DIR,
+	type ConcurrencySettings,
+	type Room
+} from "./config.ts";
 import { Manifest, stableHash, type SourceClaim, type VideoRow } from "./manifest.ts";
 import {
 	canonicalSource,
@@ -45,6 +52,15 @@ import {
 	type StageState
 } from "./dashboard.ts";
 import { localTranscript, resolveEngine, transcribeVideo } from "./transcribe.ts";
+import {
+	loadDirectorySnapshot,
+	publishDirectoryBatch,
+	recoverDirectoryPublication,
+	resolveOutputTarget,
+	validateOutputWritable,
+	verifyDirectoryPublication,
+	type OutputTarget
+} from "./output.ts";
 import {
 	loadPalaceSnapshot,
 	publishBatch,
@@ -358,26 +374,46 @@ async function publishCreator(
 	rows: VideoRow[],
 	source: string,
 	signal: AbortSignal,
-	present: Presenter
+	present: Presenter,
+	output: OutputTarget
 ): Promise<PublicationReceipt[]> {
+	const isDirectory = output.mode === "directory";
 	const release = await manifest.acquirePublication({
 		signal,
-		onWait: () => present.line("Waiting for Palace synthesis and publication…")
+		onWait: () =>
+			present.line(
+				isDirectory
+					? "Waiting for synthesis and local output…"
+					: "Waiting for Palace synthesis and publication…"
+			)
 	});
 	try {
 		for (let attempt = 1; ; attempt++) {
 			signal.throwIfAborted();
 			try {
-				return await publishCreatorAttempt(manifest, profile, key, rows, source, signal, present);
+				return await publishCreatorAttempt(
+					manifest,
+					profile,
+					key,
+					rows,
+					source,
+					signal,
+					present,
+					output
+				);
 			} catch (error) {
 				signal.throwIfAborted();
 				if (!(error instanceof PalaceBaseChangedError)) throw error;
 				if (attempt >= 3)
 					throw new Error(
-						`Palace kept moving after ${attempt} publication attempts; progress preserved. Re-run the same command. ${error.message}`,
+						`${isDirectory ? "Output directory" : "Palace"} kept moving after ${attempt} publication attempts; progress preserved. Re-run the same command. ${error.message}`,
 						{ cause: error }
 					);
-				present.narrate("Palace changed; refreshing and retrying publication");
+				present.narrate(
+					isDirectory
+						? "Output directory changed; refreshing and retrying publication"
+						: "Palace changed; refreshing and retrying publication"
+				);
 			}
 		}
 	} finally {
@@ -392,26 +428,37 @@ async function publishCreatorAttempt(
 	rows: VideoRow[],
 	source: string,
 	signal: AbortSignal,
-	present: Presenter
+	present: Presenter,
+	output: OutputTarget
 ): Promise<PublicationReceipt[]> {
-	const checkpointKey = `publication:${stableHash(key)}`;
+	const isDirectory = output.mode === "directory";
+	const isDefaultPalace = output.mode === "palace" && resolve(output.dir) === resolve(PALACE_DIR);
+	const keyHash = stableHash(key);
+	const targetScope = isDefaultPalace ? undefined : stableHash([output.mode, output.dir]);
+	const checkpointKey = targetScope
+		? `publication:${targetScope}:${keyHash}`
+		: `publication:${keyHash}`;
+	const publicationRunId = targetScope
+		? `${manifest.runId}:${targetScope}:${keyHash}`
+		: `${manifest.runId}:${keyHash}`;
 	let plan = manifest.getCheckpoint<PublicationPlan>(checkpointKey);
 	const channel = plan?.channel ?? rows[0].channel ?? "unknown";
 	if (plan) {
-		for (const receipt of plan.receipts)
-			await verifyPublication(receipt, channel, undefined, signal);
-		// A remote push can succeed before its local receipt commits.
+		for (const receipt of plan.receipts) {
+			if (isDirectory) await verifyDirectoryPublication(receipt, channel, output.dir);
+			else await verifyPublication(receipt, channel, output.dir, signal);
+		}
+		// A remote push or local write can succeed before its local receipt commits.
 		for (const room of plan.out.rooms) {
 			if (plan.receipts.some((receipt) => receipt.room === room.room)) continue;
-			const recovered = await recoverPublication(
-				{
-					runId: `${manifest.runId}:${stableHash(key)}`,
-					room: room.room as Room,
-					channel
-				},
-				undefined,
-				signal
-			);
+			const recoveryInput = {
+				runId: publicationRunId,
+				room: room.room as Room,
+				channel
+			};
+			const recovered = isDirectory
+				? await recoverDirectoryPublication(recoveryInput, output.dir)
+				: await recoverPublication(recoveryInput, output.dir, signal);
 			if (recovered) {
 				plan.receipts.push(recovered);
 				manifest.recordReceipt(`${recovered.runId}:${recovered.room}`, recovered);
@@ -427,7 +474,9 @@ async function publishCreatorAttempt(
 			present.line(`Halal gate (${note.room}, YouTube ${note.sourceId}): ${note.note}`);
 		return [];
 	}
-	const snapshot = await loadPalaceSnapshot(undefined, signal);
+	const snapshot = isDirectory
+		? await loadDirectorySnapshot(output.dir)
+		: await loadPalaceSnapshot(output.dir, signal);
 	const notes = snapshot.notes.map((note) => ({
 		...note,
 		text: withoutPublishedBlocks(note.text, plan?.receipts ?? [])
@@ -480,20 +529,20 @@ async function publishCreatorAttempt(
 		if (!room.principles.length || plan.receipts.some((receipt) => receipt.room === room.room))
 			continue;
 		signal.throwIfAborted();
-		const receipt = await publishBatch(
-			{
-				room: room.room as Room,
-				channel: plan.channel,
-				channelUrl: plan.channelUrl,
-				dateStr: plan.dateStr,
-				titles,
-				principles: room.principles,
-				halalNotes: room.halalNotes,
-				runId: `${manifest.runId}:${stableHash(key)}`,
-				expectedBase: plan.base
-			},
-			{ signal }
-		);
+		const publishInput = {
+			room: room.room as Room,
+			channel: plan.channel,
+			channelUrl: plan.channelUrl,
+			dateStr: plan.dateStr,
+			titles,
+			principles: room.principles,
+			halalNotes: room.halalNotes,
+			runId: publicationRunId,
+			expectedBase: plan.base
+		};
+		const receipt = isDirectory
+			? await publishDirectoryBatch(publishInput, output.dir)
+			: await publishBatch(publishInput, { palaceDir: output.dir, signal });
 		plan.receipts.push(receipt);
 		plan.base = receipt.verifiedHead;
 		manifest.recordReceipt(`${receipt.runId}:${receipt.room}`, receipt);
@@ -502,7 +551,9 @@ async function publishCreatorAttempt(
 		// echo of the same count, not a second claim about it.
 		present.stage(
 			"ok",
-			`Published and remotely verified ${receipt.path} (${receipt.commit.slice(0, 12)}).`
+			isDirectory
+				? `Saved locally to ${join(output.dir, receipt.path)}.`
+				: `Published and remotely verified ${receipt.path} (${receipt.commit.slice(0, 12)}).`
 		);
 		// A verified head may include a foreign commit made just after our successful push.
 		if (
@@ -511,7 +562,7 @@ async function publishCreatorAttempt(
 					next.principles.length && !plan!.receipts.some((saved) => saved.room === next.room)
 			)
 		)
-			return publishCreatorAttempt(manifest, profile, key, rows, source, signal, present);
+			return publishCreatorAttempt(manifest, profile, key, rows, source, signal, present, output);
 	}
 	plan.complete = true;
 	manifest.checkpoint(checkpointKey, plan);
@@ -536,6 +587,8 @@ export async function ingest(
 	const source = canonicalSource(url);
 	if (!Bun.which("yt-dlp", { PATH: process.env.PATH }))
 		throw new Error("yt-dlp not found. Install separately with: uv tool install yt-dlp");
+	const output = run.output ?? resolveOutputTarget({ env: process.env.YTD_OUTPUT_DIR });
+	validateOutputWritable(output);
 	const settings: ConcurrencySettings = { ...CONCURRENCY, ...run.concurrency };
 	// The session's clock, not a second one: a stage total, the live region's elapsed time and the
 	// end-to-end runtime must never be able to disagree about how long the run took.
@@ -550,6 +603,9 @@ export async function ingest(
 		model: identityLabel(profile),
 		stages: board.rows
 	});
+	present.line(
+		`Output: ${output.dir} (${output.mode}${output.source === "default" ? "" : `, ${output.source}`})`
+	);
 	if (settings.fetch <= 1)
 		present.line(
 			"YouTube concurrency 1: listing and fetching share the one request slot, so fetching starts when the listing releases it."
@@ -977,7 +1033,7 @@ export async function ingest(
 			present.status({ stages: board.rows }, true);
 			for (const [key, group] of groups) {
 				receipts.push(
-					...(await publishCreator(manifest, selected, key, group, source, signal, present))
+					...(await publishCreator(manifest, selected, key, group, source, signal, present, output))
 				);
 			}
 			signal.throwIfAborted();
@@ -1001,7 +1057,11 @@ export async function ingest(
 				present.narrate("Saved run recovered; processing remaining videos");
 				continue;
 			}
-			board.set("Publication", "done", `${groupCount(receipts.length)} verified`);
+			board.set(
+				"Publication",
+				"done",
+				`${groupCount(receipts.length)} ${output.mode === "directory" ? "saved" : "verified"}`
+			);
 			present.status({ stages: board.rows }, true);
 			manifest.completeRun();
 			completed = true;
@@ -1023,7 +1083,8 @@ export async function ingest(
 				blocked: blockedEntries,
 				held: held.size,
 				failures: failed.length,
-				warnings: listingFailures.length
+				warnings: listingFailures.length,
+				outputMode: output.mode
 			});
 			const outcome = classifyOutcome(counts);
 			present.line();

@@ -171,6 +171,8 @@ export interface RunCounts {
 	blocked?: number;
 	/** Sources a live peer owns; not this run's work, and not this run's failure either. */
 	held?: number;
+	/** Destination mode determining whether publications are verified remotely or saved locally. */
+	outputMode?: "palace" | "directory";
 }
 
 /**
@@ -214,6 +216,7 @@ export function runCounts(input: {
 	warnings: number;
 	blocked?: number;
 	held?: number;
+	outputMode?: "palace" | "directory";
 }): RunCounts {
 	return {
 		publications: input.publications,
@@ -223,7 +226,8 @@ export function runCounts(input: {
 		failures: input.failures,
 		warnings: input.warnings,
 		...(input.blocked === undefined ? {} : { blocked: input.blocked }),
-		...(input.held === undefined ? {} : { held: input.held })
+		...(input.held === undefined ? {} : { held: input.held }),
+		...(input.outputMode === undefined ? {} : { outputMode: input.outputMode })
 	};
 }
 
@@ -253,10 +257,14 @@ function count(n: number, one: string, many = `${one}s`): string {
  * Nothing here is invented — a field with no measured value is not printed at all.
  */
 export function formatOutcome(outcome: RunOutcome, counts: RunCounts): string {
+	const publicationLabel =
+		counts.outputMode === "directory"
+			? "room/creator notes saved locally"
+			: "room/creator publications remotely verified";
 	const parts = [
 		// Plural in every case, as it has always been: this field counts a kind of record, not
 		// a countable noun, and its wording is part of the line's shape rather than of this change.
-		`${groupCount(counts.publications)} room/creator publications remotely verified`,
+		`${groupCount(counts.publications)} ${publicationLabel}`,
 		`${count(counts.distilled, "source")} distilled`,
 		`${count(counts.reused, "source")} reused from saved knowledge`
 	];

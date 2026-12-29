@@ -333,6 +333,34 @@ test("a run with no sources at all reports zeroes rather than inventing work", (
 	expect(line).toContain("0 sources reused from saved knowledge");
 });
 
+test("directory output mode uses local saved wording while palace mode keeps verified wording", () => {
+	const local = runCounts({
+		publications: 2,
+		distilled: 1,
+		withKnowledge: 1,
+		captionless: 0,
+		failures: 0,
+		warnings: 0,
+		outputMode: "directory"
+	});
+	expect(local.outputMode).toBe("directory");
+	expect(formatOutcome("complete", local)).toContain("2 room/creator notes saved locally");
+	expect(formatOutcome("complete", local)).not.toContain("remotely verified");
+
+	const palace = runCounts({
+		publications: 2,
+		distilled: 1,
+		withKnowledge: 1,
+		captionless: 0,
+		failures: 0,
+		warnings: 0,
+		outputMode: "palace"
+	});
+	expect(formatOutcome("complete", palace)).toContain(
+		"2 room/creator publications remotely verified"
+	);
+});
+
 test("an interrupted run and a failed run say which one they were", () => {
 	// Both exit 1, so the label is the only thing an operator can act on.
 	expect(formatSessionOutcome("cancelled")).toStartWith("Cancelled: ingestion was interrupted.");

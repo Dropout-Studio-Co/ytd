@@ -7,6 +7,7 @@ import {
 	openSync,
 	readFileSync,
 	renameSync,
+	statSync,
 	writeFileSync
 } from "node:fs";
 import { homedir } from "node:os";
@@ -20,7 +21,8 @@ import {
 	type CustomAdapter,
 	type ModelSuggestion
 } from "./agents.ts";
-import type { ConcurrencySettings } from "./config.ts";
+import { PALACE_DIR, type ConcurrencySettings } from "./config.ts";
+import { resolveOutputPath, resolveOutputTarget, type OutputTarget } from "./output.ts";
 import type { TranscriptionRequest } from "./transcribe.ts";
 import {
 	opencodeOnboarding,
@@ -38,6 +40,7 @@ export interface Settings {
 	selected?: AgentProfile;
 	recent: AgentProfile[];
 	adapters: Record<string, CustomAdapter>;
+	outputDir?: string;
 }
 
 /**
@@ -111,6 +114,11 @@ export function loadSettings(path = SETTINGS_PATH): Settings {
 		Array.isArray(config.adapters)
 	)
 		throw new Error(`Invalid or unsupported settings in ${path}; original file preserved`);
+	if (config.outputDir !== undefined) {
+		if (typeof config.outputDir !== "string")
+			throw new Error(`Invalid outputDir in ${path}; original file preserved`);
+		resolveOutputPath(config.outputDir);
+	}
 	for (const [agent, custom] of Object.entries(config.adapters))
 		if (BUILT_INS.includes(agent as (typeof BUILT_INS)[number]))
 			throw new Error(
@@ -146,6 +154,9 @@ export interface CliArgs {
 	agent?: string;
 	model?: string;
 	effort?: string;
+	output?: string;
+	show?: boolean;
+	resetOutput?: boolean;
 	contextTokens?: number;
 	timeoutMs?: number;
 	fetchConcurrency?: number;
@@ -169,6 +180,8 @@ export interface RunSettings {
 	verbose: boolean;
 	/** Local speech-to-text for captionless videos. Off unless explicitly requested. */
 	transcription?: TranscriptionRequest;
+	/** Explicitly configured output destination (flag, env, or saved setting). */
+	output?: OutputTarget;
 }
 export function parseArgs(argv: string[]): CliArgs {
 	const out: CliArgs = { command: "run" };
@@ -186,12 +199,21 @@ export function parseArgs(argv: string[]): CliArgs {
 			out.command = "help";
 			continue;
 		}
+		if (arg === "-o" || arg.startsWith("-o=")) {
+			const value = arg.startsWith("-o=") ? arg.slice(3) : args[++i];
+			if (!value || value.startsWith("--")) throw new Error("-o requires a value");
+			if (out.output !== undefined) throw new Error("--output was supplied more than once");
+			out.output = value;
+			continue;
+		}
 		if (arg.startsWith("--")) {
 			const [flag, inline] = arg.split(/=(.*)/s);
-			const booleans: Record<string, "perf" | "verbose" | "transcribe"> = {
+			const booleans: Record<string, "perf" | "verbose" | "transcribe" | "show" | "resetOutput"> = {
 				"--perf": "perf",
 				"--verbose": "verbose",
-				"--transcribe": "transcribe"
+				"--transcribe": "transcribe",
+				"--show": "show",
+				"--reset-output": "resetOutput"
 			};
 			const boolKey = booleans[flag];
 			if (boolKey) {
@@ -219,11 +241,12 @@ export function parseArgs(argv: string[]): CliArgs {
 			};
 			const textual: Record<
 				string,
-				"agent" | "model" | "effort" | "whisperCommand" | "whisperModel"
+				"agent" | "model" | "effort" | "output" | "whisperCommand" | "whisperModel"
 			> = {
 				"--agent": "agent",
 				"--model": "model",
 				"--effort": "effort",
+				"--output": "output",
 				"--whisper-command": "whisperCommand",
 				"--whisper-model": "whisperModel"
 			};
@@ -257,6 +280,23 @@ export function parseArgs(argv: string[]): CliArgs {
 			continue;
 		} else if (!out.url && out.command === "run") out.url = arg;
 		else throw new Error(`Unexpected argument: ${arg}`);
+	}
+	if (out.command !== "help") {
+		if (out.show && out.command !== "settings") {
+			throw new Error("--show is only valid with ytd settings");
+		}
+		if (out.resetOutput && out.command !== "settings") {
+			throw new Error("--reset-output is only valid with ytd settings");
+		}
+		if (out.output !== undefined && out.command === "add") {
+			throw new Error("--output is only valid for run and settings");
+		}
+		if (out.output !== undefined && out.resetOutput) {
+			throw new Error("Cannot combine --output and --reset-output");
+		}
+		if (out.show && (out.output !== undefined || out.resetOutput)) {
+			throw new Error("Cannot combine --show with --output or --reset-output");
+		}
 	}
 	return out;
 }
@@ -678,7 +718,7 @@ async function chooseProfile(
 }
 
 export const USAGE =
-	"Usage: ytd [youtube-url] [--agent NAME --model ID] [--effort LEVEL]\n       ytd settings | ytd agents add\nAdvanced: --context-tokens N --timeout-ms N --fetch-concurrency N --extract-concurrency N\n          --fetch-pacing-ms N --max-attempts N --perf --verbose\nOptional local transcription (off by default): --transcribe --whisper-command PATH --whisper-model PATH\nNon-interactive runs require a URL and a saved or explicit agent/model.";
+	"Usage: ytd [youtube-url] [--agent NAME --model ID] [--effort LEVEL] [--output PATH | -o PATH]\n       ytd settings [--show | --output PATH | -o PATH | --reset-output] | ytd agents add\nAdvanced: --context-tokens N --timeout-ms N --fetch-concurrency N --extract-concurrency N\n          --fetch-pacing-ms N --max-attempts N --perf --verbose\nOptional local transcription (off by default): --transcribe --whisper-command PATH --whisper-model PATH\nOutput destination precedence: --output/-o > YTD_OUTPUT_DIR > saved outputDir > default Mind Palace.\nNon-interactive runs require a URL and a saved or explicit agent/model.";
 
 export async function resolveCli(
 	argv = process.argv.slice(2),
@@ -716,10 +756,50 @@ export async function resolveCli(
 		withGuide: false,
 		accessible: Boolean(process.env.NO_COLOR || process.env.TERM === "dumb")
 	});
-	if (args.command !== "run" && !interactive)
+	const settingsFlagMode =
+		args.command === "settings" && (args.show || args.output !== undefined || args.resetOutput);
+	if (args.command !== "run" && !interactive && !settingsFlagMode)
 		throw new Error(
 			"Settings and adapter setup require an interactive terminal; config.json remains unchanged."
 		);
+	if (settingsFlagMode) {
+		if (args.output !== undefined) {
+			const resolved = resolveOutputPath(args.output);
+			if (existsSync(resolved) && !statSync(resolved).isDirectory()) {
+				throw new Error(`Output path is not a directory: ${resolved}`);
+			}
+			config.outputDir = resolved;
+			saveSettings(config, options.path);
+			const target = resolveOutputTarget({ saved: config.outputDir });
+			present.stage("ok", `Output destination saved: ${target.dir} (${target.mode})`);
+			return null;
+		}
+		if (args.resetOutput) {
+			delete config.outputDir;
+			saveSettings(config, options.path);
+			const target = resolveOutputTarget({});
+			present.stage("ok", `Output destination reset to default Mind Palace: ${target.dir}`);
+			return null;
+		}
+		const target = resolveOutputTarget({
+			env: process.env.YTD_OUTPUT_DIR,
+			saved: config.outputDir
+		});
+		const rows: [string, string][] = [
+			[
+				"agent",
+				config.selected
+					? `${config.selected.agent} / ${displayModel(config.selected)}${config.selected.effort ? ` / ${config.selected.effort}` : ""}`
+					: "(not configured)"
+			],
+			["output", `${target.dir} (${target.mode}, ${target.source})`]
+		];
+		if (config.outputDir && target.source !== "settings") {
+			rows.push(["saved output", config.outputDir]);
+		}
+		present.entries("Settings", rows);
+		return null;
+	}
 	// Orientation before the first prompt, and nothing more: a person should know what the menus
 	// below are for. It is skipped entirely when output is redirected or unstyled.
 	if (interactive && args.command !== "add")
@@ -806,12 +886,35 @@ export async function resolveCli(
 		}
 	}
 	if (!validateProfile(profile)) throw new Error("Invalid agent/model selection");
+	if (args.command === "settings") {
+		const outputChoice = await ui.select(
+			"Output destination",
+			[
+				...(config.outputDir
+					? [{ value: "__keep__", label: "Keep current", hint: config.outputDir }]
+					: []),
+				{ value: "__default__", label: "Default Mind Palace", hint: PALACE_DIR },
+				{ value: "__custom__", label: "Set custom directory" }
+			],
+			config.outputDir ? "__keep__" : "__default__"
+		);
+		if (outputChoice === "__default__") {
+			delete config.outputDir;
+		} else if (outputChoice === "__custom__") {
+			const raw = await ui.text("Output directory", config.outputDir);
+			const resolved = resolveOutputPath(raw);
+			if (existsSync(resolved) && !statSync(resolved).isDirectory()) {
+				throw new Error(`Output path is not a directory: ${resolved}`);
+			}
+			config.outputDir = resolved;
+		}
+	}
 	const url =
 		args.command === "settings"
 			? undefined
 			: (args.url ?? (interactive ? await ui.text("YouTube URL") : undefined));
 	if (args.command !== "settings" && !url) throw new Error(USAGE);
-	if (interactive && !explicit) {
+	if (args.command === "settings" || (interactive && !explicit)) {
 		config.selected = profile;
 		config.recent = [
 			profile,
@@ -823,8 +926,18 @@ export async function resolveCli(
 	}
 	if (args.command === "settings") {
 		present.stage("ok", `Saved ${profile.agent} / ${displayModel(profile)}`);
+		const target = resolveOutputTarget({ saved: config.outputDir });
+		present.line(`Output: ${target.dir} (${target.mode})`);
 		return null;
 	}
+	const envOutput = process.env.YTD_OUTPUT_DIR;
+	const hasExplicitOutput =
+		args.output !== undefined ||
+		(envOutput !== undefined && envOutput.trim() !== "") ||
+		config.outputDir !== undefined;
+	const output = hasExplicitOutput
+		? resolveOutputTarget({ flag: args.output, env: envOutput, saved: config.outputDir })
+		: undefined;
 	return {
 		url: url!.trim(),
 		profile,
@@ -845,7 +958,8 @@ export async function resolveCli(
 						...(args.whisperCommand !== undefined ? { command: args.whisperCommand } : {}),
 						...(args.whisperModel !== undefined ? { model: args.whisperModel } : {})
 					}
-				: undefined
+				: undefined,
+			...(output ? { output } : {})
 		}
 	};
 }

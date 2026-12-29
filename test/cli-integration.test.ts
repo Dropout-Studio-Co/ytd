@@ -1842,3 +1842,61 @@ test.skipIf(!hasPalacePrerequisite)(
 	},
 	180_000
 );
+
+test.skipIf(!hasPalacePrerequisite)(
+	"explicit local directory output saves append-only notes without touching Palace and reports local summary",
+	async () => {
+		const f = createCliFixture();
+		const outDir = join(f.root, "local-notes");
+		try {
+			const head = fixtureGit(f.remote, "rev-parse", "main");
+			const result = await runCommand([...f.command, "--output", outDir], {
+				env: f.env,
+				timeoutMs: 60_000
+			});
+			expect(result.stderr).toBe("");
+			expect(result.code).toBe(0);
+			expect(result.stdout).toContain(`Output: ${outDir} (directory, flag)`);
+			expect(result.stdout).toContain(
+				`Saved locally to ${join(outDir, "content/field-notes.md")}.`
+			);
+			expect(result.stdout).toContain("2 room/creator notes saved locally");
+			expect(result.stdout).not.toContain("remotely verified");
+			expect(fixtureGit(f.remote, "rev-parse", "main")).toBe(head);
+
+			for (const room of ["content", "craft"]) {
+				const text = readFileSync(join(outDir, room, "field-notes.md"), "utf8");
+				expect(text).toContain("YouTube `dQw4w9WgXcQ`");
+				expect(text).toContain("[M1]");
+				expect(text).toContain("## ⚠️ Halal gate");
+			}
+
+			// Re-running against the same local directory reuses extracted knowledge and never duplicates notes.
+			const before = readFileSync(join(outDir, "content", "field-notes.md"), "utf8");
+			const calls = readFileSync(f.calls, "utf8");
+			const rerun = await runCommand([...f.command, "--output", outDir], {
+				env: f.env,
+				timeoutMs: 60_000
+			});
+			expect(rerun.stderr).toBe("");
+			expect(rerun.code).toBe(0);
+			expect(readFileSync(join(outDir, "content", "field-notes.md"), "utf8")).toBe(before);
+			expect(readFileSync(f.calls, "utf8")).toBe(calls);
+			expect(fixtureGit(f.remote, "rev-parse", "main")).toBe(head);
+
+			// Invalid file target fails fast before running any agent call.
+			const fileTarget = join(f.root, "not-a-directory");
+			writeFileSync(fileTarget, "blocking file");
+			const bad = await runCommand([...f.command, "--output", fileTarget], {
+				env: f.env,
+				timeoutMs: 60_000
+			});
+			expect(bad.code).toBe(1);
+			expect(bad.stderr).toContain("not a directory");
+			expect(readFileSync(f.calls, "utf8")).toBe(calls);
+		} finally {
+			rmSync(f.root, { recursive: true, force: true });
+		}
+	},
+	180_000
+);
