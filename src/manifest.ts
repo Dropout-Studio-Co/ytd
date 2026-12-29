@@ -150,6 +150,7 @@ export class Manifest {
 		let db: Database | undefined;
 		try {
 			db = new Database(dbPath, { readonly: true });
+			db.run("PRAGMA busy_timeout = 5000");
 			const hasVideos = db
 				.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='videos'")
 				.get();
@@ -164,9 +165,13 @@ export class Manifest {
 				.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='run_videos'")
 				.get();
 			if (hasRunVideos) {
-				for (const row of db
-					.query("SELECT DISTINCT id FROM run_videos WHERE status IN ('distilled', 'done')")
-					.all() as { id: string }[]) {
+				const hasRuns = db
+					.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runs'")
+					.get();
+				const query = hasRuns
+					? "SELECT DISTINCT rv.id FROM run_videos rv JOIN runs r ON r.id = rv.run_id WHERE rv.status IN ('distilled', 'done') AND r.status != 'superseded'"
+					: "SELECT DISTINCT id FROM run_videos WHERE status IN ('distilled', 'done')";
+				for (const row of db.query(query).all() as { id: string }[]) {
 					ids.add(row.id);
 				}
 			}

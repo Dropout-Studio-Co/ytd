@@ -90,7 +90,8 @@ Discovery, language, and preview flags:
 - `--dry-run` — preview source, resolved output destination/mode, agent/model (works even when no
   agent is configured), tabs, lang, limit, and discovered vs already-distilled counts read-only,
   without creating output directories, fetching transcripts, calling any AI agent, or mutating
-  SQLite or notes.
+  `manifest.sqlite` / run state or notes (`limits.sqlite` is still used for cross-process YouTube
+  request pacing).
 
 Optional limits and reports: `--fetch-concurrency N`, `--extract-concurrency N`,
 `--fetch-pacing-ms N`, `--max-attempts N`, `--context-tokens N`, `--timeout-ms N`, `--perf`,

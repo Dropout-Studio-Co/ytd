@@ -1142,6 +1142,16 @@ test("non-interactive settings --output, --show, and --reset-output work without
 	).rejects.toThrow("not a directory");
 	expect(existsSync(path)).toBe(false);
 
+	await expect(
+		resolveCli(["settings", "--output", join(filePath, "notes")], {
+			path,
+			interactive: false,
+			ui: noUi,
+			present
+		})
+	).rejects.toThrow("not a directory");
+	expect(existsSync(path)).toBe(false);
+
 	await resolveCli(["settings", "--output", customDir], {
 		path,
 		interactive: false,
@@ -1197,8 +1207,34 @@ test("interactive settings manages Output destination (set, keep, reset, reject 
 	await expect(runInteractive("__custom__", filePath)).rejects.toThrow("not a directory");
 	expect(existsSync(path)).toBe(false);
 
+	await expect(runInteractive("__custom__", join(filePath, "notes"))).rejects.toThrow(
+		"not a directory"
+	);
+	expect(existsSync(path)).toBe(false);
+
 	await runInteractive("__custom__", customDir);
 	expect(loadSettings(path).outputDir).toBe(customDir);
+
+	const beforeCancel = readFileSync(path, "utf8");
+	await expect(
+		resolveCli(["settings"], {
+			path,
+			interactive: true,
+			installed: (name) => name === "pi",
+			models: async () => [{ id: "m" }],
+			ui: {
+				select: async (message) => {
+					if (message === "Agent") return "pi";
+					if (message === "Model") return "m";
+					if (message === "Effort") return "__default__";
+					expect(message).toBe("Output destination");
+					throw new Cancelled();
+				},
+				text: async () => ""
+			}
+		})
+	).rejects.toThrow("Cancelled");
+	expect(readFileSync(path, "utf8")).toBe(beforeCancel);
 
 	await runInteractive("__keep__");
 	expect(loadSettings(path).outputDir).toBe(customDir);

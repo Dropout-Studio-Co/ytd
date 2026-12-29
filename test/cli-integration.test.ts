@@ -2025,7 +2025,12 @@ test.skipIf(!hasPalacePrerequisite)(
 			const fullList = readFileSync(join(discoveryDir, listFile!), "utf8");
 			expect(fullList.trim().split("\n")).toHaveLength(3);
 
-			// Limited + --no-shorts run must not overwrite .list.jsonl or request /shorts or warn partial.
+			// Limited + --no-shorts run must not overwrite .list.jsonl, touch/rotate an existing .list.partial,
+			// request /shorts, or warn partial.
+			const partialFile = listFile!.replace(/\.list\.jsonl$/, ".list.partial");
+			const previousFile = listFile!.replace(/\.list\.jsonl$/, ".list.previous");
+			const existingPartial = `${JSON.stringify({ id: "zzzzzzzzzzz", title: "Saved partial", creator: "Fixture", creatorUrl: "https://youtube.com/@fixture" })}\n`;
+			writeFileSync(join(discoveryDir, partialFile), existingPartial);
 			writeFileSync(ytdlpArgsFile, "");
 			const limited = await runCommand(
 				[process.execPath, f.cli, channel, "--output", outDir, "--limit", "1", "--no-shorts"],
@@ -2035,6 +2040,8 @@ test.skipIf(!hasPalacePrerequisite)(
 			expect(limited.code).toBe(0);
 			expect(limited.stdout).not.toContain("Partial listing staged");
 			expect(readFileSync(join(discoveryDir, listFile!), "utf8")).toBe(fullList);
+			expect(readFileSync(join(discoveryDir, partialFile), "utf8")).toBe(existingPartial);
+			expect(existsSync(join(discoveryDir, previousFile))).toBe(false);
 			const limitedYtdlp = readFileSync(ytdlpArgsFile, "utf8")
 				.trim()
 				.split("\n")
@@ -2077,6 +2084,37 @@ test.skipIf(!hasPalacePrerequisite)(
 				rmSync(langFixture.root, { recursive: true, force: true });
 			}
 		} finally {
+			rmSync(f.root, { recursive: true, force: true });
+		}
+	},
+	180_000
+);
+
+test.skipIf(!hasPalacePrerequisite)(
+	"explicit custom Mind Palace repo publishes transactionally without touching default Palace",
+	async () => {
+		const f = createCliFixture();
+		const custom = createPalaceFixture();
+		try {
+			const defaultHead = fixtureGit(f.remote, "rev-parse", "main");
+			const customHead = fixtureGit(custom.remote, "rev-parse", "main");
+			const result = await runCommand([...f.command, "--output", custom.source], {
+				env: f.env,
+				timeoutMs: 60_000
+			});
+			expect(result.stderr).toBe("");
+			expect(result.code).toBe(0);
+			expect(result.stdout).toContain(`Output: ${custom.source} (palace, flag)`);
+			expect(result.stdout).toContain("2 room/creator publications remotely verified");
+			expect(result.stdout).not.toContain("notes saved locally");
+			// Default Palace remote is completely untouched; custom Palace remote has the new commit.
+			expect(fixtureGit(f.remote, "rev-parse", "main")).toBe(defaultHead);
+			expect(fixtureGit(custom.remote, "rev-parse", "main")).not.toBe(customHead);
+			const remoteNotes = fixtureGit(custom.remote, "show", "main:content/field-notes.md");
+			expect(remoteNotes).toContain("YouTube `dQw4w9WgXcQ`");
+			expect(remoteNotes).toContain("## ⚠️ Halal gate");
+		} finally {
+			rmSync(custom.root, { recursive: true, force: true });
 			rmSync(f.root, { recursive: true, force: true });
 		}
 	},

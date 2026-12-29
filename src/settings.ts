@@ -7,7 +7,6 @@ import {
 	openSync,
 	readFileSync,
 	renameSync,
-	statSync,
 	writeFileSync
 } from "node:fs";
 import { homedir } from "node:os";
@@ -23,7 +22,12 @@ import {
 } from "./agents.ts";
 import { PALACE_DIR, type ConcurrencySettings } from "./config.ts";
 import { validateSubLangs } from "./fetch.ts";
-import { resolveOutputPath, resolveOutputTarget, type OutputTarget } from "./output.ts";
+import {
+	resolveOutputPath,
+	resolveOutputTarget,
+	validateOutputWritable,
+	type OutputTarget
+} from "./output.ts";
 import type { TranscriptionRequest } from "./transcribe.ts";
 import {
 	opencodeOnboarding,
@@ -206,6 +210,8 @@ export function parseArgs(argv: string[]): CliArgs {
 		out.command = "add";
 		args = args.slice(2);
 	}
+	const isMissingFlagValue = (value: string | undefined): value is undefined | "" =>
+		!value || value.startsWith("--") || value === "-h" || value === "-o" || value.startsWith("-o=");
 	for (let i = 0; i < args.length; i++) {
 		const arg = args[i];
 		if (arg === "--help" || arg === "-h") {
@@ -214,7 +220,7 @@ export function parseArgs(argv: string[]): CliArgs {
 		}
 		if (arg === "-o" || arg.startsWith("-o=")) {
 			const value = arg.startsWith("-o=") ? arg.slice(3) : args[++i];
-			if (!value || value.startsWith("--")) throw new Error("-o requires a value");
+			if (isMissingFlagValue(value)) throw new Error("-o requires a value");
 			if (out.output !== undefined) throw new Error("--output was supplied more than once");
 			out.output = value;
 			continue;
@@ -284,7 +290,7 @@ export function parseArgs(argv: string[]): CliArgs {
 			const textualKey = textual[flag];
 			if (!numericKey && !textualKey) throw new Error(`Unknown argument: ${flag}`);
 			const value = inline ?? args[++i];
-			if (!value || value.startsWith("--")) throw new Error(`${flag} requires a value`);
+			if (isMissingFlagValue(value)) throw new Error(`${flag} requires a value`);
 			const duplicate = (lookup: keyof CliArgs) => out[lookup] !== undefined;
 			if (numericKey) {
 				if (duplicate(numericKey)) throw new Error(`${flag} was supplied more than once`);
@@ -799,9 +805,7 @@ export async function resolveCli(
 	if (settingsFlagMode) {
 		if (args.output !== undefined) {
 			const resolved = resolveOutputPath(args.output);
-			if (existsSync(resolved) && !statSync(resolved).isDirectory()) {
-				throw new Error(`Output path is not a directory: ${resolved}`);
-			}
+			validateOutputWritable(resolveOutputTarget({ saved: resolved }), { dryRun: true });
 			config.outputDir = resolved;
 			saveSettings(config, options.path);
 			const target = resolveOutputTarget({ saved: config.outputDir });
@@ -938,9 +942,7 @@ export async function resolveCli(
 		} else if (outputChoice === "__custom__") {
 			const raw = await ui.text("Output directory", config.outputDir);
 			const resolved = resolveOutputPath(raw);
-			if (existsSync(resolved) && !statSync(resolved).isDirectory()) {
-				throw new Error(`Output path is not a directory: ${resolved}`);
-			}
+			validateOutputWritable(resolveOutputTarget({ saved: resolved }), { dryRun: true });
 			config.outputDir = resolved;
 		}
 	}

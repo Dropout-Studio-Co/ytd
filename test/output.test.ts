@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
 import {
 	chmodSync,
@@ -10,6 +11,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { Manifest } from "../src/manifest.ts";
 import {
 	detectOutputMode,
 	loadDirectorySnapshot,
@@ -300,4 +302,38 @@ test("verifyDirectoryPublication rejects tampered content", async () => {
 		readFileSync(notesPath, "utf8").replace("Reviewed: no concerns.", "Tampered.")
 	);
 	await expect(verifyDirectoryPublication(receipt, "Creator", root)).rejects.toThrow("changed");
+});
+
+test("Manifest.distilledIds excludes superseded runs and handles missing runs table", () => {
+	const dataDir = tempDir("ytd-distilled-");
+	const dbPath = join(dataDir, "manifest.sqlite");
+	const db = new Database(dbPath);
+	try {
+		db.run("CREATE TABLE runs (id TEXT PRIMARY KEY, status TEXT NOT NULL)");
+		db.run(
+			"CREATE TABLE run_videos (run_id TEXT NOT NULL, id TEXT NOT NULL, status TEXT NOT NULL, PRIMARY KEY(run_id, id))"
+		);
+		db.run("INSERT INTO runs (id, status) VALUES ('r-old', 'superseded'), ('r-cur', 'active')");
+		db.run(
+			"INSERT INTO run_videos (run_id, id, status) VALUES ('r-old', 'superseded1', 'distilled'), ('r-cur', 'active12345', 'done')"
+		);
+	} finally {
+		db.close();
+	}
+	expect([...Manifest.distilledIds(dataDir)]).toEqual(["active12345"]);
+
+	// Fallback when a legacy manifest has run_videos without a runs table.
+	const legacyDir = tempDir("ytd-distilled-legacy-");
+	const legacyDb = new Database(join(legacyDir, "manifest.sqlite"));
+	try {
+		legacyDb.run(
+			"CREATE TABLE run_videos (run_id TEXT NOT NULL, id TEXT NOT NULL, status TEXT NOT NULL)"
+		);
+		legacyDb.run(
+			"INSERT INTO run_videos (run_id, id, status) VALUES ('r1', 'legacy12345', 'distilled')"
+		);
+	} finally {
+		legacyDb.close();
+	}
+	expect([...Manifest.distilledIds(legacyDir)]).toEqual(["legacy12345"]);
 });

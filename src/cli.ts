@@ -1,11 +1,12 @@
 #!/usr/bin/env bun
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import {
 	CONCURRENCY,
 	DATA_DIR,
 	DEFAULTS,
 	PALACE_DIR,
+	RUN_DIR,
 	type ConcurrencySettings,
 	type Room
 } from "./config.ts";
@@ -717,7 +718,15 @@ export async function ingest(
 	// extraction therefore starts while the channel is still being listed, the complete inventory is
 	// never a prerequisite for eligible work, and nothing ever holds a 50,000-video listing in
 	// memory: one batch is staged, one is registered, one is in flight.
-	const discovery = new DiscoveryLog(storageIdentity(source));
+	// A limited run must never share the channel's durable staging files, or it would rotate an
+	// existing `.list.partial` into `.list.previous`, leave a truncated `.list.partial` shadowing
+	// `.list.jsonl`, or warn about a partial listing that was intentionally capped.
+	let limitedDiscoveryDir: string | undefined;
+	if (isLimited) {
+		mkdirSync(RUN_DIR, { recursive: true });
+		limitedDiscoveryDir = mkdtempSync(join(RUN_DIR, "limited-discovery-"));
+	}
+	const discovery = new DiscoveryLog(storageIdentity(source), limitedDiscoveryDir);
 	const listedIds = new Set<string>();
 	// Alias identities are needed from the first fetch onwards, so the base set is taken now and
 	// the per-creator aliases are added as batches arrive. It is the same array the pipeline reads.
@@ -821,7 +830,7 @@ export async function ingest(
 	const settleInventory = (): void => {
 		if (inventorySettled) return;
 		inventorySettled = true;
-		if (isLimited && listingResolved && !listingPartial) {
+		if (isLimited) {
 			discovery.abandon();
 			return;
 		}
@@ -1177,7 +1186,11 @@ export async function ingest(
 						`Registration stopped: ${error instanceof Error ? error.message : String(error)}`
 					);
 			}
-			settleInventory();
+			try {
+				settleInventory();
+			} finally {
+				if (limitedDiscoveryDir) rmSync(limitedDiscoveryDir, { recursive: true, force: true });
+			}
 			sourceClaim?.release();
 		} finally {
 			try {

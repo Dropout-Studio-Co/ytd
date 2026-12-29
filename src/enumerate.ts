@@ -487,6 +487,8 @@ export async function discoverStream(
 ): Promise<DiscoveryResult> {
 	const source = canonicalSource(value);
 	const slug = storageIdentity(source);
+	if (options.limit !== undefined && (!Number.isSafeInteger(options.limit) || options.limit < 1))
+		throw new Error("Limit must be a positive integer.");
 	const id = parseVideoId(source);
 	const aliases = new Set<string>(sourceAliases(value));
 	const aliasFor = (item: VideoItem): void => {

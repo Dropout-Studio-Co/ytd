@@ -386,3 +386,11 @@ try {
 		rmSync(root, { recursive: true, force: true });
 	}
 }, 60_000);
+
+test("discoverStream rejects invalid limit for single-video URLs before fetching metadata", async () => {
+	for (const limit of [0, -1, 1.5, Number.NaN]) {
+		await expect(
+			discoverStream("https://youtu.be/dQw4w9WgXcQ", ["videos"], undefined, () => {}, { limit })
+		).rejects.toThrow("Limit must be a positive integer.");
+	}
+});
