@@ -394,3 +394,183 @@ test("discoverStream rejects invalid limit for single-video URLs before fetching
 		).rejects.toThrow("Limit must be a positive integer.");
 	}
 });
+
+test("discovery uses lightweight yt-dlp flags for single videos and lazy streaming for channels", async () => {
+	const singleUrl = "https://www.youtube.com/watch?v=aaaaaaaaaaa";
+	const single = await fixture({ [singleUrl]: { rows: [first] } }, singleUrl);
+	expect(single.code).toBe(0);
+	expect(single.calls).toHaveLength(1);
+	expect(single.calls[0]).toContain("--ignore-no-formats-error");
+	expect(single.calls[0]).toContain("--extractor-args");
+	expect(single.calls[0]).toContain(
+		"youtube:player_skip=js,configs;skip=hls,dash,translated_subs;player_client=web"
+	);
+	expect(single.calls[0]).toContain("--dump-single-json");
+	expect(single.calls[0]).not.toContain("--js-runtimes");
+
+	const chan = await fixture({
+		[`${channel}/videos`]: { rows: [first] },
+		[`${channel}/shorts`]: { rows: [second] }
+	});
+	expect(chan.code).toBe(0);
+	expect(chan.calls).toHaveLength(2);
+	for (const args of chan.calls) {
+		expect(args).toContain("--flat-playlist");
+		expect(args).toContain("--lazy-playlist");
+		expect(args).toContain("--dump-json");
+		expect(args).not.toContain("--js-runtimes");
+	}
+}, 60_000);
+
+test("concurrentTabs overlaps unbounded channel tabs, deduplicates IDs, and stays sequential when limited", async () => {
+	const root = mkdtempSync(join(tmpdir(), "ytd-enumerate-concurrent-"));
+	try {
+		const barrier = join(root, "barrier");
+		const calls = join(root, "calls.jsonl");
+		// Videos tab waits until shorts tab has also started, proving genuine concurrent overlap.
+		writeFakeExecutable(
+			root,
+			"yt-dlp",
+			`import {appendFileSync, existsSync, writeFileSync} from "node:fs";
+const args=process.argv.slice(2);
+const url=args.at(-1);
+appendFileSync(process.env.YTD_CALLS, JSON.stringify(args)+"\\n");
+if (url.endsWith("/shorts")) {
+  writeFileSync(process.env.YTD_BARRIER, "shorts-started");
+  console.log(JSON.stringify(${JSON.stringify(second)}));
+  console.log(JSON.stringify(${JSON.stringify(third)}));
+} else if (url.endsWith("/videos")) {
+  if (process.env.YTD_WAIT_FOR_SHORTS === "1") {
+    const deadline = Date.now() + 5000;
+    while (!existsSync(process.env.YTD_BARRIER)) {
+      if (Date.now() > deadline) { console.error("ERROR: tabs did not overlap"); process.exit(1); }
+      await Bun.sleep(10);
+    }
+  }
+  console.log(JSON.stringify(${JSON.stringify(first)}));
+  console.log(JSON.stringify(${JSON.stringify(second)}));
+}
+`
+		);
+		const source = join(import.meta.dir, "../src/enumerate.ts");
+		const runOverlap = await runCommand(
+			[
+				process.execPath,
+				"-e",
+				`import {discoverStream} from ${JSON.stringify(source)};
+const items=[];
+const res=await discoverStream(process.argv[1],["videos","shorts"],undefined,(b)=>{items.push(...b);},{concurrentTabs:true});
+console.log(JSON.stringify({res,ids:items.map(i=>i.id).sort()}));`,
+				channel
+			],
+			{
+				env: {
+					...envWithPath(root),
+					YTD_CALLS: calls,
+					YTD_BARRIER: barrier,
+					YTD_WAIT_FOR_SHORTS: "1"
+				},
+				timeoutMs: 15_000
+			}
+		);
+		expect(runOverlap.code).toBe(0);
+		const parsed = JSON.parse(runOverlap.stdout) as {
+			res: Awaited<ReturnType<typeof discoverStream>>;
+			ids: string[];
+		};
+		expect(parsed.ids).toEqual([first.id, second.id, third.id]);
+		expect(parsed.res.discovered).toBe(3);
+		expect(parsed.res.perTab).toEqual({ videos: 2, shorts: 2 });
+		expect(parsed.res.listingFailures).toEqual([]);
+
+		// With limit set, concurrentTabs must stay sequential and never spawn shorts when videos fills limit.
+		writeFileSync(calls, "");
+		const runLimited = await runCommand(
+			[
+				process.execPath,
+				"-e",
+				`import {discoverStream} from ${JSON.stringify(source)};
+const items=[];
+const res=await discoverStream(process.argv[1],["videos","shorts"],undefined,(b)=>{items.push(...b);},{concurrentTabs:true,limit:2});
+console.log(JSON.stringify({res,ids:items.map(i=>i.id)}));`,
+				channel
+			],
+			{
+				env: {
+					...envWithPath(root),
+					YTD_CALLS: calls,
+					YTD_BARRIER: barrier,
+					YTD_WAIT_FOR_SHORTS: "0"
+				},
+				timeoutMs: 15_000
+			}
+		);
+		expect(runLimited.code).toBe(0);
+		const limitedCalls = readFileSync(calls, "utf8")
+			.trim()
+			.split("\n")
+			.filter(Boolean)
+			.map((line) => JSON.parse(line) as string[]);
+		expect(limitedCalls).toHaveLength(1);
+		expect(limitedCalls[0].at(-1)).toBe(`${channel}/videos`);
+
+		// Outer cancellation aborts and settles all concurrent tabs cleanly.
+		writeFakeExecutable(root, "yt-dlp", `setInterval(()=>{}, 1000); await new Promise(()=>{});`);
+		const runCancelled = await runCommand(
+			[
+				process.execPath,
+				"-e",
+				`import {discoverStream} from ${JSON.stringify(source)};
+const controller=new AbortController();
+setTimeout(()=>controller.abort(), 100);
+try {
+ await discoverStream(process.argv[1],["videos","shorts"],controller.signal,()=>{},{concurrentTabs:true});
+} catch(error) { console.error(error.message); process.exitCode=1; }`,
+				channel
+			],
+			{ env: envWithPath(root), timeoutMs: 15_000 }
+		);
+		expect(runCancelled.code).toBe(1);
+		expect(runCancelled.stderr).toContain("Listing cancelled");
+
+		// A failure from a later tab propagates its own root cause and releases every acquired lease.
+		const runSiblingError = await runCommand(
+			[
+				process.execPath,
+				"-e",
+				`import {discoverStream} from ${JSON.stringify(source)};
+let acquired = 0;
+let released = 0;
+const beginRequest = async () => {
+ const index = ++acquired;
+ if (index === 2) {
+  await Bun.sleep(50);
+  throw new Error("Limiter exploded on second tab");
+ }
+ let done = false;
+ return () => { if (!done) { done = true; released++; } };
+};
+try {
+ await discoverStream(process.argv[1],["videos","shorts"],undefined,()=>{},{concurrentTabs:true,beginRequest});
+ console.error("Expected error");
+ process.exitCode = 2;
+} catch(error) {
+ console.log(JSON.stringify({ message: error instanceof Error ? error.message : String(error), acquired, released }));
+}`,
+				channel
+			],
+			{ env: envWithPath(root), timeoutMs: 15_000 }
+		);
+		expect(runSiblingError.code).toBe(0);
+		const siblingResult = JSON.parse(runSiblingError.stdout) as {
+			message: string;
+			acquired: number;
+			released: number;
+		};
+		expect(siblingResult.message).toBe("Limiter exploded on second tab");
+		expect(siblingResult.acquired).toBe(2);
+		expect(siblingResult.released).toBe(1);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+}, 60_000);

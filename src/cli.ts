@@ -619,6 +619,11 @@ export async function ingest(
 	};
 	if (run.dryRun) {
 		const discoveredIds = new Set<string>();
+		// Overlap read-only local field-notes scanning with YouTube discovery.
+		const localIdsPromise = readLocalSourceIds(output.dir).then(
+			(ids) => ({ ok: true as const, ids }),
+			(error: unknown) => ({ ok: false as const, error })
+		);
 		let result: DiscoveryResult;
 		try {
 			result = await discoverStream(
@@ -631,7 +636,8 @@ export async function ingest(
 				{
 					batchSize: CONCURRENCY.discoveryBatch,
 					beginRequest,
-					...(limit !== undefined ? { limit } : {})
+					...(limit !== undefined ? { limit } : {}),
+					...(limit === undefined && settings.fetch > 1 ? { concurrentTabs: true } : {})
 				}
 			);
 		} finally {
@@ -646,8 +652,9 @@ export async function ingest(
 			);
 		}
 		const distilled = Manifest.distilledIds(join(DATA_DIR, "library"));
-		const localIds = await readLocalSourceIds(output.dir);
-		for (const id of localIds) distilled.add(id);
+		const localResult = await localIdsPromise;
+		if (!localResult.ok) throw localResult.error;
+		for (const id of localResult.ids) distilled.add(id);
 		let alreadyDistilled = 0;
 		for (const id of discoveredIds) {
 			if (distilled.has(id)) alreadyDistilled++;

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
-import { DEFAULTS, jsRuntimeArgs } from "./config.ts";
+import { DEFAULTS } from "./config.ts";
 import { runCommand, streamCommand, type CommandResult } from "./process.ts";
 // The sanitiser, not the presenter: this module reports what a provider said, and must not depend
 // on the layer that draws a terminal.
@@ -271,6 +271,8 @@ export async function enumerateChannelStream(
 		flushIntervalMs?: number;
 		/** Stop discovery cleanly once this many distinct videos have been seen. */
 		limit?: number;
+		/** Enumerate multiple channel tabs concurrently when unbounded (still governed by beginRequest). */
+		concurrentTabs?: boolean;
 	} = {}
 ): Promise<ListingStreamResult> {
 	if (options.limit !== undefined && (!Number.isSafeInteger(options.limit) || options.limit < 1)) {
@@ -289,8 +291,11 @@ export async function enumerateChannelStream(
 	let malformed = 0;
 	let discovered = 0;
 	let partial = false;
-	for (const { tab, url } of tabUrls(value, tabs)) {
-		if (limit !== undefined && seen.size >= limit) break;
+	const targets = tabUrls(value, tabs);
+	const listTab = async (
+		{ tab, url }: { tab: string; url: string },
+		tabSignal: AbortSignal | undefined
+	): Promise<boolean> => {
 		let batch: VideoItem[] = [];
 		let count = 0;
 		const flush = () => {
@@ -306,11 +311,11 @@ export async function enumerateChannelStream(
 		};
 		const tabAbort = new AbortController();
 		let limitReached = false;
-		const onOuterAbort = () => tabAbort.abort(signal?.reason);
-		if (signal?.aborted) tabAbort.abort(signal.reason);
-		else signal?.addEventListener("abort", onOuterAbort, { once: true });
+		const onOuterAbort = () => tabAbort.abort(tabSignal?.reason);
+		if (tabSignal?.aborted) tabAbort.abort(tabSignal.reason);
+		else tabSignal?.addEventListener("abort", onOuterAbort, { once: true });
 		const request = await options.beginRequest?.(tabAbort.signal).catch((error) => {
-			signal?.removeEventListener("abort", onOuterAbort);
+			tabSignal?.removeEventListener("abort", onOuterAbort);
 			throw error;
 		});
 		const flusher = setInterval(flush, flushIntervalMs);
@@ -318,7 +323,7 @@ export async function enumerateChannelStream(
 		let result;
 		try {
 			result = await streamCommand(
-				["yt-dlp", ...jsRuntimeArgs(), "--flat-playlist", "--dump-json", url],
+				["yt-dlp", "--flat-playlist", "--lazy-playlist", "--dump-json", url],
 				{ signal: tabAbort.signal, timeoutMs: 15 * 60_000 },
 				(line) => {
 					if (limitReached || !line.trim()) return;
@@ -363,15 +368,15 @@ export async function enumerateChannelStream(
 		} finally {
 			clearInterval(flusher);
 			request?.();
-			signal?.removeEventListener("abort", onOuterAbort);
+			tabSignal?.removeEventListener("abort", onOuterAbort);
 		}
-		if (signal?.aborted || (result.cancelled && !limitReached)) {
+		if (tabSignal?.aborted || (result.cancelled && !limitReached)) {
 			throw new Error("Listing cancelled.");
 		}
 		if (limitReached) {
 			flush();
 			perTab[tab] = count;
-			break;
+			return true;
 		}
 		const errors = result.stderr.split(/\r?\n/).filter((line) => line.startsWith("ERROR:"));
 		const absentTab =
@@ -390,6 +395,41 @@ export async function enumerateChannelStream(
 		}
 		flush();
 		perTab[tab] = count;
+		return false;
+	};
+	if (options.concurrentTabs && limit === undefined && targets.length > 1) {
+		const groupAbort = new AbortController();
+		const onSignal = () => groupAbort.abort(signal?.reason);
+		if (signal?.aborted) groupAbort.abort(signal.reason);
+		else signal?.addEventListener("abort", onSignal, { once: true });
+		let hasFirstError = false;
+		let firstError: unknown;
+		try {
+			const settled = await Promise.allSettled(
+				targets.map((target) =>
+					listTab(target, groupAbort.signal).catch((error: unknown) => {
+						if (!groupAbort.signal.aborted && !hasFirstError) {
+							hasFirstError = true;
+							firstError = error;
+						}
+						groupAbort.abort(error);
+						throw error;
+					})
+				)
+			);
+			if (hasFirstError) throw firstError;
+			const rejected = settled.find(
+				(entry): entry is PromiseRejectedResult => entry.status === "rejected"
+			);
+			if (rejected) throw rejected.reason;
+		} finally {
+			signal?.removeEventListener("abort", onSignal);
+		}
+	} else {
+		for (const target of targets) {
+			if (limit !== undefined && seen.size >= limit) break;
+			if (await listTab(target, signal)) break;
+		}
 	}
 	return { perTab, listingFailures, discovered, malformed, partial };
 }
@@ -483,6 +523,8 @@ export async function discoverStream(
 		beginRequest?: (signal: AbortSignal | undefined) => Promise<() => void>;
 		/** Stop discovery cleanly once this many distinct videos have been seen. */
 		limit?: number;
+		/** Enumerate multiple channel tabs concurrently when unbounded (still governed by beginRequest). */
+		concurrentTabs?: boolean;
 	} = {}
 ): Promise<DiscoveryResult> {
 	const source = canonicalSource(value);
@@ -496,15 +538,19 @@ export async function discoverStream(
 	};
 	if (id) {
 		// A single video's metadata is its own YouTube request and takes the same shared slot.
+		// Only id, title, and creator metadata are read here, so skip player JS, configs, and
+		// streaming manifests instead of spawning a JS runtime to resolve media formats.
 		const request = await options.beginRequest?.(signal);
 		let result;
 		try {
 			result = await runCommand(
 				[
 					"yt-dlp",
-					...jsRuntimeArgs(),
 					"--skip-download",
 					"--no-playlist",
+					"--ignore-no-formats-error",
+					"--extractor-args",
+					"youtube:player_skip=js,configs;skip=hls,dash,translated_subs;player_client=web",
 					"--dump-single-json",
 					source
 				],
