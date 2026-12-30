@@ -35,7 +35,7 @@ See README.md for user commands, recovery, settings, and isolation details. Pres
   videos stay included.
 - Ingestion reports total wall-clock runtime once after cleanup; progress and diagnostics use the
   sanitising presenter, with plain output for redirected or unsupported terminals.
-- `bun install --frozen-lockfile`, `bun test`, `bun run check`, `bun run lint` before landing.
+- `bun install --frozen-lockfile`, `bun test` (single file: `bun test test/<file>.test.ts`), `bun run check`, `bun run lint` before landing.
   `bun run bench` runs local synthetic benchmarks (`bench/`; compiled Rust kernels are untracked).
 - Terminal UI changes need the real-PTY suite (`test/ui-pty*.test.ts`), not only `test/ui.test.ts`.
 - Keep TypeScript 7 compiler / TypeScript 6 ESLint compatibility; no unrelated upgrades.
@@ -87,4 +87,4 @@ imports (Bun). Conventional Commits, **no AI co-author**.
 
 ## Swiss Design — mandatory for all frontend/UI work
 
-For every website and web application, **always apply Swiss International Style principles to all frontend UI and design work, without exception. This is the required structural baseline, not an optional aesthetic direction.** Before creating, editing, reviewing, or auditing UI, read and follow `/Users/beyourahi/.agents/skills/swiss-design/SKILL.md`; when the stack is not Tailwind, translate the implementation syntax while preserving the principles. Enforce its grid-first, mobile-first, typographic, whitespace, hierarchy, restrained-color, responsive, and accessibility rules. Express project and client branding inside this system; brand requirements do not waive the Swiss principles. This directive supersedes conflicting optional style defaults elsewhere.
+For every website and web application, **always apply Swiss International Style principles to all frontend UI and design work, without exception. This is the required structural baseline, not an optional aesthetic direction.** Before creating, editing, reviewing, or auditing UI, read and follow `~/.agents/skills/swiss-design/SKILL.md`; when the stack is not Tailwind, translate the implementation syntax while preserving the principles. Enforce its grid-first, mobile-first, typographic, whitespace, hierarchy, restrained-color, responsive, and accessibility rules. Express project and client branding inside this system; brand requirements do not waive the Swiss principles. This directive supersedes conflicting optional style defaults elsewhere.

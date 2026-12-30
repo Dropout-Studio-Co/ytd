@@ -79,7 +79,6 @@ YTD keeps settings, caches and its SQLite run database under `~/.ytd/`. It never
 ├── src/             # CLI, agents, fetch, pipeline, distillation, palace publication
 ├── test/            # Bun tests with fake harnesses and temporary SQLite/Git fixtures
 ├── bench/           # Synthetic benchmarks and the Rust comparison kernels
-├── docs/            # Design notes
 ├── AGENTS.md        # Architecture and Palace contract for coding agents
 └── package.json
 ```
@@ -167,7 +166,9 @@ This project follows [Conventional Commits](https://www.conventionalcommits.org/
 
 ## Pull Request Workflow
 
-### Before Opening a PR
+Repository maintainers commit directly to `main` per [Git Workflow](#git-workflow) and [AGENTS.md](./AGENTS.md). External contributors submitting a pull request from a fork should follow the checklist below.
+
+### Before Submitting
 
 ```bash
 bun install --frozen-lockfile
@@ -196,7 +197,8 @@ Reviews focus on correctness, security, scope, and fit with the existing archite
 Tests run on Bun's test runner with fake harness processes and temporary SQLite/Git repositories. Real subscriptions, models and YouTube availability are separate live checks, never part of the suite.
 
 ```bash
-bun test
+bun test                        # full suite
+bun test test/settings.test.ts  # single test file
 bun run check
 bun run lint
 ```
