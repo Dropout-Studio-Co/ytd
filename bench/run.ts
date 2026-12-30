@@ -1,6 +1,7 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { prependProcessPath, writeFakeExecutable } from "../test/fake-exec.ts";
 import { CONCURRENCY } from "../src/config.ts";
 import {
 	Dashboard,
@@ -41,7 +42,11 @@ const sizes = sizeArg
 	: [100, 1_000, 10_000];
 const withRust = !args.includes("--no-rust");
 const rustRoot = join(import.meta.dir, "rust");
-const rustBinary = join(rustRoot, ".build", "kernels");
+const rustBinary = join(
+	rustRoot,
+	".build",
+	process.platform === "win32" ? "kernels.exe" : "kernels"
+);
 const profile = { agent: "bench", model: "exact-model" };
 let indexBuilt = false;
 
@@ -138,18 +143,16 @@ async function measureStubStartup(dir: string): Promise<number> {
 async function benchListing(dir: string, size: number): Promise<void> {
 	const bin = join(dir, "bin");
 	mkdirSync(bin, { recursive: true });
-	writeFileSync(
-		join(bin, "yt-dlp"),
-		`#!${process.execPath}
-const url = process.argv.at(-1);
-if (url.endsWith("/shorts")) process.exit(0);
+	writeFakeExecutable(
+		bin,
+		"yt-dlp",
+		`const url = process.argv.at(-1);
+if (url?.endsWith("/shorts")) process.exit(0);
 for (let i = 0; i < ${size}; i++)
   console.log(JSON.stringify({ id: ("v" + String(i)).padStart(11, "0"), title: "Video " + i, channel: "Creator " + Math.floor(i / 1000), channel_url: "https://www.youtube.com/@creator" + Math.floor(i / 1000) }));
 `
 	);
-	chmodSync(join(bin, "yt-dlp"), 0o755);
-	const originalPath = process.env.PATH;
-	process.env.PATH = `${bin}:${originalPath}`;
+	const restorePath = prependProcessPath(bin);
 	try {
 		const staged = new DiscoveryLog(`bench-${size}`, dir);
 		staged.begin();
@@ -177,7 +180,7 @@ for (let i = 0; i < ${size}; i++)
 		if (listing.discovered !== size)
 			throw new Error(`listing lost identities: expected ${size}, read ${listing.discovered}`);
 	} finally {
-		process.env.PATH = originalPath;
+		restorePath();
 	}
 }
 
@@ -562,7 +565,14 @@ function fnv(bytes: string): string {
 
 async function buildRust(): Promise<boolean> {
 	if (existsSync(rustBinary)) return true;
-	const rustc = Bun.which("rustc") ?? join(process.env.HOME ?? "", ".cargo", "bin", "rustc");
+	const rustc =
+		Bun.which("rustc") ??
+		join(
+			process.env.USERPROFILE ?? process.env.HOME ?? "",
+			".cargo",
+			"bin",
+			process.platform === "win32" ? "rustc.exe" : "rustc"
+		);
 	if (!existsSync(rustc)) return false;
 	mkdirSync(join(rustRoot, ".build"), { recursive: true });
 	const build = await runCommand([rustc, "-O", "-o", rustBinary, join(rustRoot, "kernels.rs")], {
